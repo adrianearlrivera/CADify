@@ -12,14 +12,43 @@ export interface EngineBridge {
   exportStl(): string;
 }
 
+interface WasmCadEngineInstance {
+  get_document_json(): string;
+  tessellate_scene_json(): string;
+  add_box(name: string, w: number, h: number, d: number, cx: number, cy: number, cz: number): void;
+  add_cylinder(name: string, r: number, h: number, cx: number, cy: number, cz: number): void;
+  load_document_json(json: string): void;
+  export_stl(): string;
+}
+
+interface WasmCadModule {
+  default(): Promise<unknown>;
+  CadEngine: new (name: string) => WasmCadEngineInstance;
+}
+
+// Vite resolves this glob at build time: empty when `build:wasm` has not been run,
+// preventing runtime 404 / MIME-type errors from dynamic imports of missing files.
+const wasmModules = import.meta.glob<WasmCadModule>("./wasm/pkg/cad_wasm.js");
+
+function cloneDocument(doc: CadDocument): CadDocument {
+  if (typeof structuredClone === "function") {
+    return structuredClone(doc);
+  }
+  return JSON.parse(JSON.stringify(doc)) as CadDocument;
+}
+
 /**
  * Loads the compiled Rust WASM kernel (`cad-wasm`) when available, and falls back
  * to a lightweight TypeScript preview bridge so the UI runs before `wasm-pack` is built.
  */
 export async function createCadEngine(): Promise<EngineBridge> {
+  const loader = Object.values(wasmModules)[0];
+  if (!loader) {
+    return createPreviewEngine();
+  }
+
   try {
-    const pkgPath = "./wasm/pkg/cad_wasm.js";
-    const wasmModule = await import(/* @vite-ignore */ pkgPath);
+    const wasmModule = await loader();
     await wasmModule.default();
     const rawEngine = new wasmModule.CadEngine("CADify Starter Part");
 
@@ -53,7 +82,8 @@ export async function createCadEngine(): Promise<EngineBridge> {
       },
       exportStl: () => rawEngine.export_stl(),
     };
-  } catch {
+  } catch (err) {
+    console.warn("[CADify] Falling back to preview kernel:", err);
     return createPreviewEngine();
   }
 }
@@ -142,7 +172,7 @@ function createPreviewEngine(): EngineBridge {
 
   return {
     mode: "preview",
-    getDocument: () => structuredClone(doc),
+    getDocument: () => cloneDocument(doc),
     tessellateScene,
     addBox(name, width, height, depth, cx, cy, cz) {
       doc.features.push({

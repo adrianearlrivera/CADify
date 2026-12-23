@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Box, Camera, Circle, Download, Eye, EyeOff, Layers, Sparkles } from "lucide-react";
 import { createCadEngine, type EngineBridge } from "./engine";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Viewport } from "./components/Viewport";
 import type { BodyMeshData, CadDocument } from "./types/cad";
 
@@ -24,12 +25,21 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    createCadEngine().then((engine) => {
-      engineRef.current = engine;
-      setEngineMode(engine.mode);
-      setDoc(engine.getDocument());
-      setBodies(engine.tessellateScene());
-    });
+    let cancelled = false;
+    createCadEngine()
+      .then((engine) => {
+        if (cancelled) return;
+        engineRef.current = engine;
+        setEngineMode(engine.mode);
+        setDoc(engine.getDocument());
+        setBodies(engine.tessellateScene());
+      })
+      .catch((err) => {
+        console.error("[CADify] Failed to initialize CAD engine:", err);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleCaptureReady = useCallback((fn: () => string) => {
@@ -68,6 +78,7 @@ export default function App() {
   const downloadRenderPng = () => {
     if (!captureRef.current) return;
     const dataUrl = captureRef.current();
+    if (!dataUrl) return;
     const a = document.createElement("a");
     a.href = dataUrl;
     a.download = "cadify-render.png";
@@ -143,15 +154,17 @@ export default function App() {
       </aside>
 
       <main>
-        <Viewport
-          bodies={bodies}
-          materials={doc?.materials ?? []}
-          selectedFeatureId={selectedId}
-          renderMode={renderMode}
-          showEdges={showEdges}
-          exposure={exposure}
-          onCaptureReady={handleCaptureReady}
-        />
+        <ErrorBoundary title="3D Viewport Error">
+          <Viewport
+            bodies={bodies}
+            materials={doc?.materials ?? []}
+            selectedFeatureId={selectedId}
+            renderMode={renderMode}
+            showEdges={showEdges}
+            exposure={exposure}
+            onCaptureReady={handleCaptureReady}
+          />
+        </ErrorBoundary>
       </main>
 
       <aside className="sidebar right">

@@ -21,10 +21,10 @@ body,
 
 .app-shell {
   display: grid;
-  grid-template-rows: 48px 1fr;
-  grid-template-columns: 248px 1fr 264px;
-  width: 100vw;
-  height: 100vh;
+  grid-template-rows: auto 1fr;
+  grid-template-columns: 248px minmax(0, 1fr) 264px;
+  width: 100%;
+  height: 100%;
 }
 
 .app-shell > main {
@@ -40,10 +40,12 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 14px;
+  flex-wrap: wrap;
+  min-height: 48px;
+  padding: 6px 14px;
   background: #0f172a;
   border-bottom: 1px solid #1e293b;
-  gap: 12px;
+  gap: 8px 12px;
 }
 
 .brand {
@@ -230,4 +232,99 @@ body,
   height: 22px;
   border-radius: 50%;
   border: 1px solid rgba(255, 255, 255, 0.2);
+}
+
+.error-boundary,
+.viewport-fallback {
+  width: 100%;
+  height: 100%;
+  min-height: 220px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: radial-gradient(circle at 50% 35%, #1e293b 0%, #0b1120 75%);
+  color: #e2e8f0;
+}
+
+.viewport-fallback {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+}
+
+.error-boundary-card,
+.viewport-fallback-card {
+  max-width: 420px;
+  width: 100%;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid #334155;
+  border-radius: 10px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: center;
+}
+
+.error-boundary-card h2,
+.viewport-fallback-card h3 {
+  font-size: 15px;
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.error-boundary-message,
+.viewport-fallback-card p {
+  font-size: 13px;
+  line-height: 1.5;
+  color: #94a3b8;
+  word-break: break-word;
+}
+
+.error-boundary-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+@media (max-width: 960px) {
+  .app-shell {
+    grid-template-columns: 196px minmax(0, 1fr) 210px;
+  }
+
+  .toolbar-group {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 720px) {
+  html,
+  body,
+  #root {
+    height: auto;
+    min-height: 100%;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+
+  .app-shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(340px, 55vh) auto auto;
+    height: auto;
+    min-height: 100vh;
+  }
+
+  .app-shell > main {
+    grid-row: 2;
+    min-height: 340px;
+  }
+
+  .sidebar {
+    border-right: none;
+    border-left: none;
+    border-top: 1px solid #1e293b;
+    overflow-y: visible;
+  }
 }
