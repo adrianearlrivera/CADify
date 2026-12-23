@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cad-sketch",
+    "crates/cad-kernel",
+    "crates/cad-io",
+    "crates/cad-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Adrian Rivera"]
+repository = "https://github.com/adrianearlrivera/CADify"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+glam = { version = "0.29", features = ["serde"] }
+thiserror = "2.0"
+uuid = { version = "1.11", features = ["v4", "serde", "js"] }
+wasm-bindgen = "0.2"

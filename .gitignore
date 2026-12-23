@@ -1,0 +1,21 @@
+# Rust
+/target
+Cargo.lock
+**/*.rs.bk
+
+# WASM build output
+/web/src/wasm/pkg
+/crates/cad-wasm/pkg
+
+# Node / Web
+/web/node_modules
+/web/dist
+/web/.vite
+*.log
+npm-debug.log*
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
