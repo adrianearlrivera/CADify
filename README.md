@@ -2,6 +2,8 @@
 
 An online parametric 3D CAD application powered by a **Rust + WebAssembly** geometry kernel and a **React + Three.js** viewport & Render Studio.
 
+**Live Demo:** https://cadify.adrianearlrivera.workers.dev
+
 ## Architecture
 
 ```text
@@ -38,6 +40,12 @@ npm run dev
 ```
 
 Open `http://localhost:5173`. (If `build:wasm` hasn't been run yet, the frontend automatically boots in Preview Mode so you can explore the viewport and UI immediately.)
+
+### 4. Deploy to Cloudflare Workers
+```bash
+cd web
+npm run deploy
+```
 
 ## Roadmap
 - [x] **Phase 1**: Cargo workspace, `cad-sketch`, `cad-kernel`, `cad-io`, `cad-wasm`, Three.js PBR viewport, Render Studio mode, STL export

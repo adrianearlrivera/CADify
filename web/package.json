@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "build:wasm": "wasm-pack build ../crates/cad-wasm --target web --out-dir ../../web/src/wasm/pkg"
+    "build:wasm": "wasm-pack build ../crates/cad-wasm --target web --out-dir ../../web/src/wasm/pkg",
+    "deploy": "npm run build && wrangler deploy",
+    "cf-typegen": "wrangler types"
   },
   "dependencies": {
     "lucide-react": "^0.469.0",
@@ -21,6 +23,7 @@
     "@types/three": "^0.172.0",
     "@vitejs/plugin-react": "^4.3.4",
     "typescript": "^5.7.2",
-    "vite": "^6.0.6"
+    "vite": "^7.0.0",
+    "wrangler": "^4.0.0"
   }
 }

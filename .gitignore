@@ -11,6 +11,8 @@ Cargo.lock
 /web/node_modules
 /web/dist
 /web/.vite
+.wrangler
+.dev.vars*
 *.log
 npm-debug.log*
 
