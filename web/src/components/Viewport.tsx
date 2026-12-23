@@ -7,22 +7,35 @@ import type {
   BodyMeshData,
   CameraPreset,
   FeatureDef,
+  FeaturePatchDef,
   GizmoMode,
   MaterialDef,
+  SelectedFace,
   TransformDef,
 } from "../types/cad";
+import {
+  applyFacePushPull,
+  buildFaceOverlayGeometry,
+  classifyFace,
+  projectRayOntoAxis,
+} from "../faceEditing";
 
 interface ViewportProps {
   bodies: BodyMeshData[];
   features: FeatureDef[];
   materials: MaterialDef[];
   selectedFeatureId: number | null;
+  selectedFace: SelectedFace | null;
   gizmoMode: GizmoMode;
   snapEnabled: boolean;
   renderMode: boolean;
   showEdges: boolean;
   exposure: number;
   onSelectFeature: (id: number | null) => void;
+  onSelectFace: (face: SelectedFace | null) => void;
+  onRequestFaceMode: () => void;
+  onFacePushPullStart: () => void;
+  onFacePushPull: (featureId: number, patch: FeaturePatchDef) => void;
   onTransformStart: () => void;
   onTransformChange: (featureId: number, transform: TransformDef) => void;
   onCaptureReady: (captureFn: () => string) => void;
@@ -34,12 +47,17 @@ export function Viewport({
   features,
   materials,
   selectedFeatureId,
+  selectedFace,
   gizmoMode,
   snapEnabled,
   renderMode,
   showEdges,
   exposure,
   onSelectFeature,
+  onSelectFace,
+  onRequestFaceMode,
+  onFacePushPullStart,
+  onFacePushPull,
   onTransformStart,
   onTransformChange,
   onCaptureReady,
@@ -60,22 +78,52 @@ export function Viewport({
   const isGizmoDraggingRef = useRef(false);
   const justFinishedDragRef = useRef(false);
   const hoveredIdRef = useRef<number | null>(null);
+  const hoverFaceOverlayRef = useRef<THREE.Mesh | null>(null);
+  const selectedFaceOverlayRef = useRef<THREE.Mesh | null>(null);
+  const pushPullHandleRef = useRef<THREE.Group | null>(null);
+  const faceDragRef = useRef<{
+    feature: FeatureDef;
+    face: SelectedFace;
+    axisOrigin: THREE.Vector3;
+    axisDir: THREE.Vector3;
+    startT: number;
+    downClientX: number;
+    downClientY: number;
+    hasMoved: boolean;
+  } | null>(null);
 
   // Latest-value refs for event handlers inside mount effect
+  const featuresRef = useRef<FeatureDef[]>(features);
   const selectedIdRef = useRef<number | null>(selectedFeatureId);
+  const selectedFaceRef = useRef<SelectedFace | null>(selectedFace);
+  const gizmoModeRef = useRef<GizmoMode>(gizmoMode);
+  const snapEnabledRef = useRef<boolean>(snapEnabled);
   const renderModeRef = useRef<boolean>(renderMode);
   const onSelectRef = useRef(onSelectFeature);
+  const onSelectFaceRef = useRef(onSelectFace);
+  const onRequestFaceModeRef = useRef(onRequestFaceMode);
+  const onFacePushPullStartRef = useRef(onFacePushPullStart);
+  const onFacePushPullRef = useRef(onFacePushPull);
   const onTransformStartRef = useRef(onTransformStart);
   const onTransformChangeRef = useRef(onTransformChange);
 
+  featuresRef.current = features;
   selectedIdRef.current = selectedFeatureId;
+  selectedFaceRef.current = selectedFace;
+  gizmoModeRef.current = gizmoMode;
+  snapEnabledRef.current = snapEnabled;
   renderModeRef.current = renderMode;
   onSelectRef.current = onSelectFeature;
+  onSelectFaceRef.current = onSelectFace;
+  onRequestFaceModeRef.current = onRequestFaceMode;
+  onFacePushPullStartRef.current = onFacePushPullStart;
+  onFacePushPullRef.current = onFacePushPull;
   onTransformStartRef.current = onTransformStart;
   onTransformChangeRef.current = onTransformChange;
 
   const [viewportError, setViewportError] = useState<string | null>(null);
   const [retryCount, setRetryCount] = useState(0);
+  const [liveFaceDelta, setLiveFaceDelta] = useState<{ label: string; delta: number } | null>(null);
 
   const applyCameraPreset = useCallback((preset: CameraPreset) => {
     const camera = cameraRef.current;
@@ -273,23 +321,180 @@ export function Viewport({
     groupRef.current = bodiesGroup;
     scene.add(bodiesGroup);
 
-    // Raycaster for 3D click-to-select & hover highlight
+    // Face Push/Pull overlays + 3D arrow handle
+    const hoverFaceMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      opacity: 0.32,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const hoverFaceOverlay = new THREE.Mesh(new THREE.BufferGeometry(), hoverFaceMat);
+    hoverFaceOverlay.visible = false;
+    hoverFaceOverlay.renderOrder = 2;
+    scene.add(hoverFaceOverlay);
+    hoverFaceOverlayRef.current = hoverFaceOverlay;
+
+    const selectedFaceMat = new THREE.MeshBasicMaterial({
+      color: 0x0ea5e9,
+      opacity: 0.45,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const selectedFaceOverlay = new THREE.Mesh(new THREE.BufferGeometry(), selectedFaceMat);
+    selectedFaceOverlay.visible = false;
+    selectedFaceOverlay.renderOrder = 3;
+    scene.add(selectedFaceOverlay);
+    selectedFaceOverlayRef.current = selectedFaceOverlay;
+
+    const pushPullHandle = new THREE.Group();
+    pushPullHandle.visible = false;
+    pushPullHandle.renderOrder = 10;
+    const handleMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, depthTest: false });
+    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 14, 16), handleMat);
+    shaft.position.y = 7;
+    shaft.userData.isPushPullHandle = true;
+    const tip = new THREE.Mesh(new THREE.ConeGeometry(1.6, 4.4, 20), handleMat);
+    tip.position.y = 15.6;
+    tip.userData.isPushPullHandle = true;
+    const baseDisc = new THREE.Mesh(new THREE.SphereGeometry(1.1, 16, 12), handleMat);
+    baseDisc.position.y = 0.6;
+    baseDisc.userData.isPushPullHandle = true;
+    // Invisible wider grab collider for effortless dragging
+    const grabCollider = new THREE.Mesh(
+      new THREE.CylinderGeometry(3.2, 3.2, 20, 12),
+      new THREE.MeshBasicMaterial({ visible: false })
+    );
+    grabCollider.position.y = 9;
+    grabCollider.userData.isPushPullHandle = true;
+    pushPullHandle.add(shaft, tip, baseDisc, grabCollider);
+    scene.add(pushPullHandle);
+    pushPullHandleRef.current = pushPullHandle;
+
+    // Raycaster for 3D click-to-select, hover highlight, and Face Push/Pull
     const raycaster = new THREE.Raycaster();
     const pointerNdc = new THREE.Vector2();
     let downPos: { x: number; y: number } | null = null;
 
-    const getHitMesh = (clientX: number, clientY: number): THREE.Mesh | null => {
+    const updateRayFromClient = (clientX: number, clientY: number): boolean => {
       const rect = renderer.domElement.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return null;
+      if (rect.width <= 0 || rect.height <= 0) return false;
       pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
       pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointerNdc, camera);
+      return true;
+    };
+
+    const getHitResult = (clientX: number, clientY: number): THREE.Intersection<THREE.Mesh> | null => {
+      if (!updateRayFromClient(clientX, clientY)) return null;
       const meshes = Array.from(meshMapRef.current.values());
       const hits = raycaster.intersectObjects(meshes, false);
       if (hits.length > 0 && hits[0].object instanceof THREE.Mesh) {
-        return hits[0].object;
+        return hits[0] as THREE.Intersection<THREE.Mesh>;
       }
       return null;
+    };
+
+    const isHittingPushPullHandle = (clientX: number, clientY: number): boolean => {
+      if (!pushPullHandle.visible) return false;
+      if (!updateRayFromClient(clientX, clientY)) return false;
+      const hits = raycaster.intersectObjects(pushPullHandle.children, false);
+      return hits.length > 0;
+    };
+
+    const resolveFaceFromHit = (
+      hit: THREE.Intersection<THREE.Mesh>
+    ): { feature: FeatureDef; face: SelectedFace; mesh: THREE.Mesh } | null => {
+      const mesh = hit.object;
+      const featureId = mesh.userData.featureId as number | undefined;
+      if (typeof featureId !== "number" || !hit.face) return null;
+      const feature = featuresRef.current.find((f) => f.id === featureId);
+      if (!feature) return null;
+      const classified = classifyFace(feature, hit.face.normal);
+      return {
+        feature,
+        mesh,
+        face: {
+          featureId,
+          faceId: classified.faceId,
+          label: classified.label,
+          localNormal: [
+            classified.canonicalNormal.x,
+            classified.canonicalNormal.y,
+            classified.canonicalNormal.z,
+          ],
+        },
+      };
+    };
+
+    const updateHoverFaceOverlay = (clientX: number, clientY: number) => {
+      if (gizmoModeRef.current !== "face" || renderModeRef.current || faceDragRef.current) {
+        hoverFaceOverlay.visible = false;
+        return;
+      }
+      const hit = getHitResult(clientX, clientY);
+      const resolved = hit ? resolveFaceFromHit(hit) : null;
+      if (!resolved) {
+        hoverFaceOverlay.visible = false;
+        return;
+      }
+      const prefN = new THREE.Vector3(...resolved.face.localNormal);
+      const overlay = buildFaceOverlayGeometry(
+        resolved.mesh.geometry,
+        resolved.feature,
+        resolved.face.faceId,
+        prefN
+      );
+      if (!overlay) {
+        hoverFaceOverlay.visible = false;
+        return;
+      }
+      hoverFaceOverlay.geometry.dispose();
+      hoverFaceOverlay.geometry = overlay.geometry;
+      resolved.mesh.updateMatrixWorld(true);
+      hoverFaceOverlay.matrixAutoUpdate = false;
+      hoverFaceOverlay.matrix.copy(resolved.mesh.matrixWorld);
+      hoverFaceOverlay.matrixWorldNeedsUpdate = true;
+      hoverFaceOverlay.visible = true;
+    };
+
+    const startFaceDrag = (
+      feature: FeatureDef,
+      face: SelectedFace,
+      mesh: THREE.Mesh,
+      clientX: number,
+      clientY: number
+    ) => {
+      if (!updateRayFromClient(clientX, clientY)) return;
+      const prefN = new THREE.Vector3(...face.localNormal);
+      const overlay = buildFaceOverlayGeometry(mesh.geometry, feature, face.faceId, prefN);
+      mesh.updateMatrixWorld(true);
+      const localOrigin = overlay ? overlay.centroid : new THREE.Vector3();
+      const localNorm = overlay ? overlay.normal : prefN;
+      overlay?.geometry.dispose();
+
+      const worldOrigin = localOrigin.clone().applyMatrix4(mesh.matrixWorld);
+      const worldQuat = new THREE.Quaternion();
+      mesh.getWorldQuaternion(worldQuat);
+      const worldNormal = localNorm.clone().applyQuaternion(worldQuat).normalize();
+
+      const startT = projectRayOntoAxis(raycaster.ray, worldOrigin, worldNormal);
+      const clonedFeature: FeatureDef = JSON.parse(JSON.stringify(feature));
+
+      faceDragRef.current = {
+        feature: clonedFeature,
+        face,
+        axisOrigin: worldOrigin,
+        axisDir: worldNormal,
+        startT,
+        downClientX: clientX,
+        downClientY: clientY,
+        hasMoved: false,
+      };
+      controls.enabled = false;
+      hoverFaceOverlay.visible = false;
+      renderer.domElement.style.cursor = "grabbing";
     };
 
     const setHoveredMesh = (nextId: number | null) => {
@@ -322,10 +527,46 @@ export function Viewport({
     const onPointerDown = (e: PointerEvent) => {
       if (e.button !== 0) return;
       downPos = { x: e.clientX, y: e.clientY };
+
+      if (!renderModeRef.current && gizmoModeRef.current === "face") {
+        // 1. Check if grabbing the 3D Push/Pull arrow handle
+        if (isHittingPushPullHandle(e.clientX, e.clientY) && selectedFaceRef.current) {
+          const sf = selectedFaceRef.current;
+          const feat = featuresRef.current.find((f) => f.id === sf.featureId);
+          const mesh = meshMapRef.current.get(sf.featureId);
+          if (feat && mesh) {
+            startFaceDrag(feat, sf, mesh, e.clientX, e.clientY);
+            return;
+          }
+        }
+
+        // 2. Check if pressing directly on a face — selects it and allows immediate drag!
+        const hit = getHitResult(e.clientX, e.clientY);
+        const resolved = hit ? resolveFaceFromHit(hit) : null;
+        if (resolved) {
+          onSelectRef.current(resolved.feature.id);
+          onSelectFaceRef.current(resolved.face);
+          startFaceDrag(resolved.feature, resolved.face, resolved.mesh, e.clientX, e.clientY);
+        }
+      }
     };
 
     const onPointerUp = (e: PointerEvent) => {
-      if (e.button !== 0 || !downPos) return;
+      if (e.button !== 0) return;
+
+      if (faceDragRef.current) {
+        const hadMoved = faceDragRef.current.hasMoved;
+        faceDragRef.current = null;
+        controls.enabled = true;
+        setLiveFaceDelta(null);
+        renderer.domElement.style.cursor = "pointer";
+        if (hadMoved) {
+          downPos = null;
+          return;
+        }
+      }
+
+      if (!downPos) return;
       const dx = e.clientX - downPos.x;
       const dy = e.clientY - downPos.y;
       downPos = null;
@@ -334,42 +575,112 @@ export function Viewport({
       if (isGizmoDraggingRef.current || justFinishedDragRef.current) return;
       if (renderModeRef.current) return;
 
-      const hit = getHitMesh(e.clientX, e.clientY);
-      if (hit && typeof hit.userData.featureId === "number") {
-        onSelectRef.current(hit.userData.featureId);
+      const hit = getHitResult(e.clientX, e.clientY);
+      if (hit && typeof hit.object.userData.featureId === "number") {
+        if (gizmoModeRef.current === "face") {
+          const resolved = resolveFaceFromHit(hit);
+          if (resolved) {
+            onSelectRef.current(resolved.feature.id);
+            onSelectFaceRef.current(resolved.face);
+          }
+        } else {
+          onSelectRef.current(hit.object.userData.featureId);
+        }
       } else {
         onSelectRef.current(null);
+        onSelectFaceRef.current(null);
       }
     };
 
     const onPointerMove = (e: PointerEvent) => {
+      if (faceDragRef.current) {
+        const drag = faceDragRef.current;
+        const moveDist = Math.hypot(e.clientX - drag.downClientX, e.clientY - drag.downClientY);
+        if (!drag.hasMoved && moveDist < 3) return;
+        if (!drag.hasMoved) {
+          drag.hasMoved = true;
+          onFacePushPullStartRef.current();
+        }
+        if (!updateRayFromClient(e.clientX, e.clientY)) return;
+        const currT = projectRayOntoAxis(raycaster.ray, drag.axisOrigin, drag.axisDir);
+        let delta = currT - drag.startT;
+        if (snapEnabledRef.current) {
+          delta = Math.round(delta / 5) * 5;
+        } else {
+          delta = Math.round(delta * 2) / 2;
+        }
+        const patch = applyFacePushPull(drag.feature, drag.face.faceId, delta);
+        if (patch) {
+          onFacePushPullRef.current(drag.feature.id, patch);
+          setLiveFaceDelta({ label: drag.face.label, delta });
+        }
+        return;
+      }
+
       if (isGizmoDraggingRef.current || renderModeRef.current) {
         setHoveredMesh(null);
+        hoverFaceOverlay.visible = false;
         renderer.domElement.style.cursor = isGizmoDraggingRef.current ? "grabbing" : "grab";
         return;
       }
-      const hit = getHitMesh(e.clientX, e.clientY);
-      const hitId = hit && typeof hit.userData.featureId === "number" ? hit.userData.featureId : null;
+
+      if (gizmoModeRef.current === "face") {
+        if (isHittingPushPullHandle(e.clientX, e.clientY)) {
+          renderer.domElement.style.cursor = "ns-resize";
+          hoverFaceOverlay.visible = false;
+          return;
+        }
+        updateHoverFaceOverlay(e.clientX, e.clientY);
+        const hit = getHitResult(e.clientX, e.clientY);
+        renderer.domElement.style.cursor = hit ? "pointer" : "grab";
+        return;
+      }
+
+      hoverFaceOverlay.visible = false;
+      const hit = getHitResult(e.clientX, e.clientY);
+      const hitId = hit && typeof hit.object.userData.featureId === "number" ? hit.object.userData.featureId : null;
       setHoveredMesh(hitId);
       renderer.domElement.style.cursor = hitId !== null ? "pointer" : "grab";
     };
 
+    const onDoubleClick = (e: MouseEvent) => {
+      if (renderModeRef.current) return;
+      const hit = getHitResult(e.clientX, e.clientY);
+      const resolved = hit ? resolveFaceFromHit(hit) : null;
+      if (resolved) {
+        onSelectRef.current(resolved.feature.id);
+        onSelectFaceRef.current(resolved.face);
+        onRequestFaceModeRef.current();
+      }
+    };
+
     const onPointerLeave = () => {
       setHoveredMesh(null);
+      hoverFaceOverlay.visible = false;
     };
 
     renderer.domElement.addEventListener("pointerdown", onPointerDown);
-    renderer.domElement.addEventListener("pointerup", onPointerUp);
-    renderer.domElement.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointermove", onPointerMove);
+    renderer.domElement.addEventListener("dblclick", onDoubleClick);
     renderer.domElement.addEventListener("pointerleave", onPointerLeave);
 
     onCaptureReady(() => {
       try {
         const prevGizmoVis = gizmoHelper.visible;
+        const prevSelFaceVis = selectedFaceOverlay.visible;
+        const prevHoverVis = hoverFaceOverlay.visible;
+        const prevHandleVis = pushPullHandle.visible;
         gizmoHelper.visible = false;
+        selectedFaceOverlay.visible = false;
+        hoverFaceOverlay.visible = false;
+        pushPullHandle.visible = false;
         renderer.render(scene, camera);
         const url = renderer.domElement.toDataURL("image/png");
         gizmoHelper.visible = prevGizmoVis;
+        selectedFaceOverlay.visible = prevSelFaceVis;
+        hoverFaceOverlay.visible = prevHoverVis;
+        pushPullHandle.visible = prevHandleVis;
         return url;
       } catch (err) {
         console.error("[CADify Viewport] Failed to capture render:", err);
@@ -433,9 +744,18 @@ export function Viewport({
       resizeObserver?.disconnect();
       window.removeEventListener("resize", onResize);
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
-      renderer.domElement.removeEventListener("pointerup", onPointerUp);
-      renderer.domElement.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointermove", onPointerMove);
+      renderer.domElement.removeEventListener("dblclick", onDoubleClick);
       renderer.domElement.removeEventListener("pointerleave", onPointerLeave);
+      hoverFaceOverlay.geometry.dispose();
+      hoverFaceMat.dispose();
+      selectedFaceOverlay.geometry.dispose();
+      selectedFaceMat.dispose();
+      handleMat.dispose();
+      hoverFaceOverlayRef.current = null;
+      selectedFaceOverlayRef.current = null;
+      pushPullHandleRef.current = null;
       renderer.domElement.removeEventListener("webglcontextlost", handleContextLost);
       renderer.domElement.removeEventListener("webglcontextrestored", handleContextRestored);
       transformControls.removeEventListener("dragging-changed", onDraggingChanged);
@@ -612,7 +932,7 @@ export function Viewport({
     tc.setRotationSnap(snapEnabled ? THREE.MathUtils.degToRad(15) : null);
     tc.setScaleSnap(snapEnabled ? 0.1 : null);
 
-    if (renderMode || gizmoMode === "select" || selectedFeatureId === null) {
+    if (renderMode || gizmoMode === "select" || gizmoMode === "face" || selectedFeatureId === null) {
       tc.detach();
       helper.visible = false;
       return;
@@ -631,6 +951,54 @@ export function Viewport({
     }
     helper.visible = true;
   }, [selectedFeatureId, gizmoMode, snapEnabled, renderMode, bodies, retryCount]);
+
+  // Sync Selected Face overlay & 3D Push/Pull arrow handle
+  useEffect(() => {
+    const selOverlay = selectedFaceOverlayRef.current;
+    const handle = pushPullHandleRef.current;
+    const hoverOverlay = hoverFaceOverlayRef.current;
+    if (!selOverlay || !handle) return;
+
+    if (renderMode || gizmoMode !== "face" || !selectedFace) {
+      selOverlay.visible = false;
+      handle.visible = false;
+      if (hoverOverlay) hoverOverlay.visible = false;
+      return;
+    }
+
+    const feat = features.find((f) => f.id === selectedFace.featureId);
+    const mesh = meshMapRef.current.get(selectedFace.featureId);
+    if (!feat || !mesh) {
+      selOverlay.visible = false;
+      handle.visible = false;
+      return;
+    }
+
+    const prefN = new THREE.Vector3(...selectedFace.localNormal);
+    const overlay = buildFaceOverlayGeometry(mesh.geometry, feat, selectedFace.faceId, prefN);
+    if (!overlay) {
+      selOverlay.visible = false;
+      handle.visible = false;
+      return;
+    }
+
+    mesh.updateMatrixWorld(true);
+    selOverlay.geometry.dispose();
+    selOverlay.geometry = overlay.geometry;
+    selOverlay.matrixAutoUpdate = false;
+    selOverlay.matrix.copy(mesh.matrixWorld);
+    selOverlay.matrixWorldNeedsUpdate = true;
+    selOverlay.visible = true;
+
+    const worldCentroid = overlay.centroid.clone().applyMatrix4(mesh.matrixWorld);
+    const worldQuat = new THREE.Quaternion();
+    mesh.getWorldQuaternion(worldQuat);
+    const worldNormal = overlay.normal.clone().applyQuaternion(worldQuat).normalize();
+
+    handle.position.copy(worldCentroid);
+    handle.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), worldNormal);
+    handle.visible = true;
+  }, [selectedFace, features, bodies, gizmoMode, renderMode, retryCount]);
 
   return (
     <div className="viewport" ref={containerRef}>
@@ -654,6 +1022,16 @@ export function Viewport({
         </div>
       )}
 
+      {liveFaceDelta && (
+        <div className="face-delta-pill">
+          {liveFaceDelta.label}:{" "}
+          <strong>
+            {liveFaceDelta.delta >= 0 ? "+" : ""}
+            {liveFaceDelta.delta.toFixed(1)} mm
+          </strong>
+        </div>
+      )}
+
       {viewportError ? (
         <div className="viewport-fallback" role="status">
           <div className="viewport-fallback-card">
@@ -668,7 +1046,9 @@ export function Viewport({
         <div className="viewport-hud">
           {renderMode
             ? "Render Studio • Drag to orbit • Scroll to zoom • Click Render PNG to export"
-            : `Design Mode (${gizmoMode.toUpperCase()}${snapEnabled ? " • SNAP" : ""}) • Click to select • Q/W/E/S: Tools • F: Fit • 1–4: Views`}
+            : gizmoMode === "face"
+              ? "Face Push/Pull Mode • Click & drag any face (or arrow) to grow/shrink • W/E/S: Move/Rotate/Scale"
+              : `Design Mode (${gizmoMode.toUpperCase()}${snapEnabled ? " • SNAP" : ""}) • Double-click any face to Push/Pull • P: Face • W/E/S: Tools`}
         </div>
       )}
     </div>

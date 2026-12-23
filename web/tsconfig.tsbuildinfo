@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/engine.ts","./src/main.tsx","./src/vite-env.d.ts","./src/components/errorboundary.tsx","./src/components/sketchmodal.tsx","./src/components/viewport.tsx","./src/types/cad.ts"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/engine.ts","./src/faceediting.ts","./src/main.tsx","./src/vite-env.d.ts","./src/components/errorboundary.tsx","./src/components/sketchmodal.tsx","./src/components/viewport.tsx","./src/types/cad.ts"],"version":"5.9.3"}

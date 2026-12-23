@@ -798,3 +798,58 @@ body,
     overflow-y: visible;
   }
 }
+
+.face-delta-pill {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(14, 165, 233, 0.92);
+  color: #ffffff;
+  border: 1px solid rgba(186, 230, 253, 0.65);
+  border-radius: 999px;
+  padding: 5px 14px;
+  font-size: 12px;
+  font-weight: 500;
+  pointer-events: none;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  z-index: 10;
+}
+
+.face-nudge-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  background: rgba(14, 165, 233, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+.face-nudge-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.face-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: #bae6fd;
+  background: rgba(14, 165, 233, 0.2);
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.face-nudge-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+
+.face-nudge-exact {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px;
+}

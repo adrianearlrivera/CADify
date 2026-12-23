@@ -134,6 +134,25 @@ export interface HistoryState {
   redoCount: number;
 }
 
-export type GizmoMode = "select" | "translate" | "rotate" | "scale";
+export type GizmoMode = "select" | "face" | "translate" | "rotate" | "scale";
+
+export type LogicalFaceId =
+  | "+x"
+  | "-x"
+  | "+y"
+  | "-y"
+  | "+z"
+  | "-z"
+  | "top"
+  | "bottom"
+  | "side"
+  | "surface";
+
+export interface SelectedFace {
+  featureId: number;
+  faceId: LogicalFaceId;
+  label: string;
+  localNormal: [number, number, number];
+}
 
 export type CameraPreset = "iso" | "top" | "front" | "right" | "fit";

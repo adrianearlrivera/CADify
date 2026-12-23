@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import {
   ArrowDownToLine,
+  ArrowUpDown,
   Box,
   Camera,
   Circle,
@@ -45,12 +46,15 @@ import {
   type CameraPreset,
   type FeatureDef,
   type FeatureKindDef,
+  type FeaturePatchDef,
   type GizmoMode,
   type HistoryState,
   type MaterialDef,
+  type SelectedFace,
   type TransformDef,
   type WorkplaneDef,
 } from "./types/cad";
+import { applyFacePushPull } from "./faceEditing";
 
 const AUTOSAVE_KEY = "cadify.autosave.v1";
 
@@ -88,7 +92,9 @@ export default function App() {
     redoCount: 0,
   });
   const [selectedId, setSelectedId] = useState<number | null>(1);
-  const [gizmoMode, setGizmoMode] = useState<GizmoMode>("translate");
+  const [selectedFace, setSelectedFace] = useState<SelectedFace | null>(null);
+  const [gizmoMode, setGizmoMode] = useState<GizmoMode>("face");
+  const [faceStepInput, setFaceStepInput] = useState<number>(5);
   const [snapEnabled, setSnapEnabled] = useState(false);
   const [renderMode, setRenderMode] = useState(false);
   const [showEdges, setShowEdges] = useState(true);
@@ -197,6 +203,39 @@ export default function App() {
       refreshDocOnly();
     },
     [refreshDocOnly]
+  );
+
+  const handleFacePushPullStart = useCallback(() => {
+    engineRef.current?.pushUndoSnapshot();
+  }, []);
+
+  const handleFacePushPull = useCallback(
+    (featureId: number, patch: FeaturePatchDef) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      engine.updateFeature(featureId, patch);
+      refreshFull();
+    },
+    [refreshFull]
+  );
+
+  const handleRequestFaceMode = useCallback(() => {
+    setGizmoMode("face");
+  }, []);
+
+  const handleNudgeSelectedFace = useCallback(
+    (delta: number) => {
+      const engine = engineRef.current;
+      if (!engine || !selectedFace || !doc) return;
+      const feat = doc.features.find((f) => f.id === selectedFace.featureId);
+      if (!feat) return;
+      const patch = applyFacePushPull(feat, selectedFace.faceId, delta);
+      if (!patch) return;
+      engine.pushUndoSnapshot();
+      engine.updateFeature(feat.id, patch);
+      refreshFull();
+    },
+    [doc, selectedFace, refreshFull]
   );
 
   // Add primitives
@@ -537,6 +576,8 @@ export default function App() {
 
       if (key === "q") {
         setGizmoMode("select");
+      } else if (key === "p") {
+        setGizmoMode("face");
       } else if (key === "w" || key === "g") {
         setGizmoMode("translate");
       } else if (key === "e" || key === "r") {
@@ -618,6 +659,13 @@ export default function App() {
             title="Select (Q)"
           >
             <MousePointer2 size={13} /> Select
+          </button>
+          <button
+            className={`btn ${gizmoMode === "face" ? "active" : ""}`}
+            onClick={() => setGizmoMode("face")}
+            title="Push/Pull Face (P) — click & drag any face to grow or shrink"
+          >
+            <ArrowUpDown size={13} /> Face
           </button>
           <button
             className={`btn ${gizmoMode === "translate" ? "active" : ""}`}
@@ -750,12 +798,17 @@ export default function App() {
             features={doc?.features ?? []}
             materials={doc?.materials ?? []}
             selectedFeatureId={selectedId}
+            selectedFace={selectedFace}
             gizmoMode={gizmoMode}
             snapEnabled={snapEnabled}
             renderMode={renderMode}
             showEdges={showEdges}
             exposure={exposure}
             onSelectFeature={setSelectedId}
+            onSelectFace={setSelectedFace}
+            onRequestFaceMode={handleRequestFaceMode}
+            onFacePushPullStart={handleFacePushPullStart}
+            onFacePushPull={handleFacePushPull}
             onTransformStart={handleTransformStart}
             onTransformChange={handleTransformChange}
             onCaptureReady={handleCaptureReady}
@@ -804,6 +857,47 @@ export default function App() {
           </div>
         ) : selectedFeature && doc ? (
           <div className="inspector-stack">
+            {gizmoMode === "face" && selectedFace && selectedFace.featureId === selectedFeature.id && (
+              <div className="face-nudge-card">
+                <div className="face-nudge-header">
+                  <span className="panel-title" style={{ color: "#38bdf8" }}>
+                    Face Push / Pull
+                  </span>
+                  <span className="face-badge">{selectedFace.label}</span>
+                </div>
+                <div className="face-nudge-row">
+                  <button className="btn compact" onClick={() => handleNudgeSelectedFace(-5)}>
+                    -5
+                  </button>
+                  <button className="btn compact" onClick={() => handleNudgeSelectedFace(-1)}>
+                    -1
+                  </button>
+                  <button className="btn compact" onClick={() => handleNudgeSelectedFace(1)}>
+                    +1
+                  </button>
+                  <button className="btn compact" onClick={() => handleNudgeSelectedFace(5)}>
+                    +5
+                  </button>
+                </div>
+                <div className="face-nudge-exact">
+                  <input
+                    type="number"
+                    className="num-input"
+                    value={faceStepInput}
+                    step={1}
+                    onChange={(e) => setFaceStepInput(parseFloat(e.target.value) || 0)}
+                    aria-label="Exact push/pull distance in mm"
+                  />
+                  <button
+                    className="btn primary compact"
+                    onClick={() => handleNudgeSelectedFace(faceStepInput)}
+                  >
+                    Pull mm
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Name & Quick Actions */}
             <div className="field">
               <label>Feature Name</label>
