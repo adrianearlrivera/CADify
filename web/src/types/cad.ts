@@ -7,6 +7,28 @@ export interface MaterialDef {
   opacity: number;
 }
 
+export interface TransformDef {
+  position: [number, number, number];
+  rotation: [number, number, number]; // Euler XYZ in degrees
+  scale: [number, number, number];
+}
+
+export const DEFAULT_TRANSFORM: TransformDef = {
+  position: [0, 0, 0],
+  rotation: [0, 0, 0],
+  scale: [1, 1, 1],
+};
+
+export function createDefaultTransform(
+  position: [number, number, number] = [0, 0, 0]
+): TransformDef {
+  return {
+    position: [position[0], position[1], position[2]],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+  };
+}
+
 export interface TriangleMeshData {
   positions: number[];
   normals: number[];
@@ -18,18 +40,83 @@ export interface BodyMeshData {
   featureId: number;
   name: string;
   materialId: string;
+  transform: TransformDef;
   mesh: TriangleMeshData;
 }
+
+export type WorkplaneDef = "XZ" | "XY" | "YZ";
+
+export type SketchProfileDef =
+  | { type: "rectangle"; width: number; height: number }
+  | { type: "circle"; radius: number; segments?: number };
+
+export interface SketchDef {
+  plane: WorkplaneDef;
+  offset: number;
+  profile: SketchProfileDef;
+}
+
+export type FeatureKindDef =
+  | {
+      type: "box";
+      width: number;
+      height: number;
+      depth: number;
+      center: [number, number, number];
+    }
+  | {
+      type: "cylinder";
+      radius: number;
+      height: number;
+      segments: number;
+      center: [number, number, number];
+    }
+  | {
+      type: "sphere";
+      radius: number;
+      segments: number;
+      center: [number, number, number];
+    }
+  | {
+      type: "cone";
+      bottomRadius: number;
+      topRadius: number;
+      height: number;
+      segments: number;
+      center: [number, number, number];
+    }
+  | {
+      type: "extrude";
+      sketch: SketchDef;
+      depth: number;
+    }
+  | {
+      type: "mesh";
+      mesh: TriangleMeshData;
+    };
 
 export interface FeatureDef {
   id: number;
   name: string;
   visible: boolean;
   materialId: string;
-  kind:
-    | { type: "box"; width: number; height: number; depth: number; center: [number, number, number] }
-    | { type: "cylinder"; radius: number; height: number; segments: number; center: [number, number, number] }
-    | { type: "extrude"; depth: number };
+  transform: TransformDef;
+  kind: FeatureKindDef;
+}
+
+export interface FeaturePatchDef {
+  name?: string;
+  visible?: boolean;
+  materialId?: string;
+  transform?: TransformDef;
+  kind?: FeatureKindDef;
+}
+
+export interface RenderSettingsDef {
+  environment: string;
+  exposure: number;
+  showEdges: boolean;
+  backgroundColor: string;
 }
 
 export interface CadDocument {
@@ -37,10 +124,16 @@ export interface CadDocument {
   units: string;
   features: FeatureDef[];
   materials: MaterialDef[];
-  renderSettings: {
-    environment: string;
-    exposure: number;
-    showEdges: boolean;
-    backgroundColor: string;
-  };
+  renderSettings: RenderSettingsDef;
 }
+
+export interface HistoryState {
+  canUndo: boolean;
+  canRedo: boolean;
+  undoCount: number;
+  redoCount: number;
+}
+
+export type GizmoMode = "select" | "translate" | "rotate" | "scale";
+
+export type CameraPreset = "iso" | "top" | "front" | "right" | "fit";
