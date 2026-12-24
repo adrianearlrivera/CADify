@@ -5,6 +5,9 @@ export interface MaterialDef {
   metallic: number;
   roughness: number;
   opacity: number;
+  textureId?: string;
+  clearcoat?: number;
+  clearcoatRoughness?: number;
 }
 
 export interface TransformDef {
@@ -63,6 +66,8 @@ export type FeatureKindDef =
       height: number;
       depth: number;
       center: [number, number, number];
+      bevelRadius?: number;
+      bevelStyle?: "fillet" | "chamfer";
     }
   | {
       type: "cylinder";
@@ -89,6 +94,42 @@ export type FeatureKindDef =
       type: "extrude";
       sketch: SketchDef;
       depth: number;
+      operation?: "boss" | "cut";
+      targetId?: number;
+      bevelRadius?: number;
+      bevelStyle?: "fillet" | "chamfer";
+    }
+  | {
+      type: "revolve";
+      profile: Array<[number, number]>;
+      axis: "X" | "Y" | "Z";
+      angleDeg: number;
+      segments: number;
+    }
+  | {
+      type: "boolean";
+      operation: "subtract" | "union" | "intersect";
+      targetId: number;
+      toolId: number;
+    }
+  | {
+      type: "linearPattern";
+      sourceId: number;
+      count: number;
+      spacing: [number, number, number];
+    }
+  | {
+      type: "circularPattern";
+      sourceId: number;
+      count: number;
+      axis: "X" | "Y" | "Z";
+      angleDeg: number;
+    }
+  | {
+      type: "mirror";
+      sourceId: number;
+      plane: WorkplaneDef;
+      offset: number;
     }
   | {
       type: "mesh";
@@ -112,11 +153,36 @@ export interface FeaturePatchDef {
   kind?: FeatureKindDef;
 }
 
+export type StudioPreset =
+  | "dark-showroom"
+  | "white-cyclorama"
+  | "golden-studio"
+  | "cool-blueprint"
+  | "neon-rim";
+
+export type FloorStyle = "satin" | "glossy" | "matte" | "off";
+
 export interface RenderSettingsDef {
   environment: string;
   exposure: number;
   showEdges: boolean;
   backgroundColor: string;
+  studioPreset?: StudioPreset;
+  envRotation?: number;
+  envIntensity?: number;
+  shadowOpacity?: number;
+  floorStyle?: FloorStyle;
+  focalLength?: 24 | 35 | 50 | 85;
+  turntableSpeed?: 0 | 0.25 | 0.6;
+  renderScale?: 1 | 2 | 4;
+  transparentBg?: boolean;
+}
+
+export interface SectionViewState {
+  enabled: boolean;
+  axis: "X" | "Y" | "Z";
+  offset: number;
+  flipped: boolean;
 }
 
 export interface CadDocument {

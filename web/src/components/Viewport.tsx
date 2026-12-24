@@ -10,6 +10,8 @@ import type {
   FeaturePatchDef,
   GizmoMode,
   MaterialDef,
+  RenderSettingsDef,
+  SectionViewState,
   SelectedFace,
   TransformDef,
 } from "../types/cad";
@@ -19,6 +21,38 @@ import {
   classifyFace,
   projectRayOntoAxis,
 } from "../faceEditing";
+import {
+  applyBoxProjectionUVs,
+  getPbrTextureSet,
+  type PbrTextureId,
+} from "../materials/pbrTextures";
+import {
+  buildStudioEnvironment,
+  createRadialFloorAlphaMap,
+  STUDIO_PRESETS,
+  type StudioPresetId,
+} from "../materials/studioEnvironments";
+
+const VALID_PBR_TEXTURE_IDS = new Set<PbrTextureId>([
+  "brushed-steel",
+  "carbon-fiber",
+  "walnut-wood",
+  "concrete",
+  "knurled-steel",
+  "matte-abs",
+  "hammered-copper",
+  "polished-marble",
+  "pebbled-leather",
+]);
+
+function isValidPbrTextureId(id: string | undefined): id is PbrTextureId {
+  return typeof id === "string" && VALID_PBR_TEXTURE_IDS.has(id as PbrTextureId);
+}
+
+export interface RenderCaptureOptions {
+  scale?: 1 | 2 | 4;
+  transparentBg?: boolean;
+}
 
 interface ViewportProps {
   bodies: BodyMeshData[];
@@ -31,6 +65,8 @@ interface ViewportProps {
   renderMode: boolean;
   showEdges: boolean;
   exposure: number;
+  sectionView: SectionViewState;
+  renderSettings: RenderSettingsDef;
   onSelectFeature: (id: number | null) => void;
   onSelectFace: (face: SelectedFace | null) => void;
   onRequestFaceMode: () => void;
@@ -38,7 +74,7 @@ interface ViewportProps {
   onFacePushPull: (featureId: number, patch: FeaturePatchDef) => void;
   onTransformStart: () => void;
   onTransformChange: (featureId: number, transform: TransformDef) => void;
-  onCaptureReady: (captureFn: () => string) => void;
+  onCaptureReady: (captureFn: (options?: RenderCaptureOptions) => string) => void;
   onCameraActionsReady?: (applyPreset: (preset: CameraPreset) => void) => void;
 }
 
@@ -53,6 +89,8 @@ export function Viewport({
   renderMode,
   showEdges,
   exposure,
+  sectionView,
+  renderSettings,
   onSelectFeature,
   onSelectFace,
   onRequestFaceMode,
@@ -74,6 +112,17 @@ export function Viewport({
   const meshMapRef = useRef<Map<number, THREE.Mesh>>(new Map());
   const gridRef = useRef<THREE.GridHelper | null>(null);
   const axesRef = useRef<THREE.AxesHelper | null>(null);
+  const roomEnvTexRef = useRef<THREE.Texture | null>(null);
+  const studioEnvRef = useRef<{
+    envRT: THREE.WebGLRenderTarget;
+    pmrem: THREE.PMREMGenerator;
+  } | null>(null);
+  const groundShadowMatRef = useRef<THREE.ShadowMaterial | null>(null);
+  const studioFloorRef = useRef<THREE.Mesh | null>(null);
+  const studioFloorMatRef = useRef<THREE.MeshPhysicalMaterial | null>(null);
+  const clipPlaneRef = useRef<THREE.Plane>(new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0));
+  const sectionHelperRef = useRef<THREE.Group | null>(null);
+  const lastFocalLengthRef = useRef<number | null>(null);
 
   const isGizmoDraggingRef = useRef(false);
   const justFinishedDragRef = useRef(false);
@@ -99,6 +148,8 @@ export function Viewport({
   const gizmoModeRef = useRef<GizmoMode>(gizmoMode);
   const snapEnabledRef = useRef<boolean>(snapEnabled);
   const renderModeRef = useRef<boolean>(renderMode);
+  const renderSettingsRef = useRef<RenderSettingsDef>(renderSettings);
+  const sectionViewRef = useRef<SectionViewState>(sectionView);
   const onSelectRef = useRef(onSelectFeature);
   const onSelectFaceRef = useRef(onSelectFace);
   const onRequestFaceModeRef = useRef(onRequestFaceMode);
@@ -113,6 +164,8 @@ export function Viewport({
   gizmoModeRef.current = gizmoMode;
   snapEnabledRef.current = snapEnabled;
   renderModeRef.current = renderMode;
+  renderSettingsRef.current = renderSettings;
+  sectionViewRef.current = sectionView;
   onSelectRef.current = onSelectFeature;
   onSelectFaceRef.current = onSelectFace;
   onRequestFaceModeRef.current = onRequestFaceMode;
@@ -189,6 +242,10 @@ export function Viewport({
 
     const camera = new THREE.PerspectiveCamera(42, width / height, 0.5, 2500);
     camera.position.set(85, 65, 95);
+    const initialFocal = renderSettingsRef.current.focalLength ?? 50;
+    camera.setFocalLength(initialFocal);
+    camera.updateProjectionMatrix();
+    lastFocalLengthRef.current = initialFocal;
     cameraRef.current = camera;
 
     let renderer: THREE.WebGLRenderer;
@@ -210,7 +267,10 @@ export function Viewport({
     renderer.setClearColor(0x000000, 0);
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.localClippingEnabled = true;
+    renderer.toneMapping = renderModeRef.current
+      ? THREE.AgXToneMapping
+      : THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = exposure;
     renderer.domElement.style.display = "block";
     renderer.domElement.style.width = "100%";
@@ -224,6 +284,7 @@ export function Viewport({
       pmrem = new THREE.PMREMGenerator(renderer);
       const roomEnv = new RoomEnvironment();
       envTex = pmrem.fromScene(roomEnv, 0.04).texture;
+      roomEnvTexRef.current = envTex;
       scene.environment = envTex;
       roomEnv.dispose();
     } catch (err) {
@@ -231,6 +292,7 @@ export function Viewport({
       pmrem?.dispose();
       pmrem = null;
       envTex = null;
+      roomEnvTexRef.current = null;
     }
 
     const controls = new OrbitControls(camera, renderer.domElement);
@@ -301,13 +363,59 @@ export function Viewport({
     rimLight.position.set(-90, 50, -80);
     scene.add(rimLight);
 
-    const ground = new THREE.Mesh(
-      new THREE.PlaneGeometry(400, 400),
-      new THREE.ShadowMaterial({ opacity: 0.25 })
-    );
+    const groundGeo = new THREE.PlaneGeometry(400, 400);
+    const groundShadowMat = new THREE.ShadowMaterial({ opacity: 0.25 });
+    groundShadowMatRef.current = groundShadowMat;
+    const ground = new THREE.Mesh(groundGeo, groundShadowMat);
     ground.rotation.x = -Math.PI / 2;
     ground.receiveShadow = true;
     scene.add(ground);
+
+    // Reflective Studio Floor Disc (Render Studio)
+    const floorAlphaMap = createRadialFloorAlphaMap();
+    const studioFloorGeo = new THREE.CircleGeometry(180, 64);
+    const studioFloorMat = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color("#181c24"),
+      roughness: 0.34,
+      metalness: 0.16,
+      clearcoat: 0.35,
+      clearcoatRoughness: 0.22,
+      alphaMap: floorAlphaMap,
+      transparent: true,
+      depthWrite: false,
+    });
+    const studioFloor = new THREE.Mesh(studioFloorGeo, studioFloorMat);
+    studioFloor.rotation.x = -Math.PI / 2;
+    studioFloor.position.y = -0.02;
+    studioFloor.receiveShadow = true;
+    studioFloor.visible = false;
+    scene.add(studioFloor);
+    studioFloorRef.current = studioFloor;
+    studioFloorMatRef.current = studioFloorMat;
+
+    // SolidWorks Section View Plane Helper
+    const sectionHelperGroup = new THREE.Group();
+    const sectionPlaneGeo = new THREE.PlaneGeometry(140, 140);
+    const sectionPlaneMat = new THREE.MeshBasicMaterial({
+      color: 0x06b6d4,
+      opacity: 0.14,
+      transparent: true,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const sectionPlaneMesh = new THREE.Mesh(sectionPlaneGeo, sectionPlaneMat);
+    const sectionBorderGeo = new THREE.EdgesGeometry(sectionPlaneGeo);
+    const sectionBorderMat = new THREE.LineBasicMaterial({
+      color: 0x22d3ee,
+      opacity: 0.85,
+      transparent: true,
+    });
+    const sectionBorderLines = new THREE.LineSegments(sectionBorderGeo, sectionBorderMat);
+    sectionHelperGroup.add(sectionPlaneMesh, sectionBorderLines);
+    sectionHelperGroup.visible = false;
+    sectionHelperGroup.renderOrder = 1;
+    scene.add(sectionHelperGroup);
+    sectionHelperRef.current = sectionHelperGroup;
 
     const grid = new THREE.GridHelper(200, 20, 0x334155, 0x1e293b);
     gridRef.current = grid;
@@ -665,26 +773,62 @@ export function Viewport({
     renderer.domElement.addEventListener("dblclick", onDoubleClick);
     renderer.domElement.addEventListener("pointerleave", onPointerLeave);
 
-    onCaptureReady(() => {
+    onCaptureReady((options?: RenderCaptureOptions) => {
+      const scale = options?.scale ?? 1;
+      const transparentBg = options?.transparentBg ?? false;
+      const prevSize = new THREE.Vector2();
+      renderer.getSize(prevSize);
+      const prevPixelRatio = renderer.getPixelRatio();
+      const prevAspect = camera.aspect;
+      const prevBg = scene.background;
+      const prevGizmoVis = gizmoHelper.visible;
+      const prevSelFaceVis = selectedFaceOverlay.visible;
+      const prevHoverVis = hoverFaceOverlay.visible;
+      const prevHandleVis = pushPullHandle.visible;
+      const prevSectionHelperVis = sectionHelperGroup.visible;
+      const prevStudioFloorVis = studioFloor.visible;
+
       try {
-        const prevGizmoVis = gizmoHelper.visible;
-        const prevSelFaceVis = selectedFaceOverlay.visible;
-        const prevHoverVis = hoverFaceOverlay.visible;
-        const prevHandleVis = pushPullHandle.visible;
+        const targetW = Math.min(Math.max(Math.round(prevSize.x * scale), 1), 3840);
+        const targetH = Math.min(Math.max(Math.round(prevSize.y * scale), 1), 2160);
+
         gizmoHelper.visible = false;
         selectedFaceOverlay.visible = false;
         hoverFaceOverlay.visible = false;
         pushPullHandle.visible = false;
+        sectionHelperGroup.visible = false;
+        if (transparentBg) {
+          scene.background = null;
+          studioFloor.visible = false;
+        }
+
+        renderer.setPixelRatio(1);
+        renderer.setSize(targetW, targetH, false);
+        camera.aspect = targetW / targetH;
+        camera.updateProjectionMatrix();
+
         renderer.render(scene, camera);
-        const url = renderer.domElement.toDataURL("image/png");
+        return renderer.domElement.toDataURL("image/png");
+      } catch (err) {
+        console.error("[CADify Viewport] Failed to capture render:", err);
+        return "";
+      } finally {
+        renderer.setPixelRatio(prevPixelRatio);
+        renderer.setSize(prevSize.x, prevSize.y, false);
+        camera.aspect = prevAspect;
+        camera.updateProjectionMatrix();
+        scene.background = prevBg;
         gizmoHelper.visible = prevGizmoVis;
         selectedFaceOverlay.visible = prevSelFaceVis;
         hoverFaceOverlay.visible = prevHoverVis;
         pushPullHandle.visible = prevHandleVis;
-        return url;
-      } catch (err) {
-        console.error("[CADify Viewport] Failed to capture render:", err);
-        return "";
+        sectionHelperGroup.visible = prevSectionHelperVis;
+        studioFloor.visible = prevStudioFloorVis;
+        try {
+          renderer.render(scene, camera);
+        } catch {
+          // Ignore restore render errors if context was lost
+        }
       }
     });
 
@@ -723,10 +867,22 @@ export function Viewport({
     renderer.domElement.addEventListener("webglcontextlost", handleContextLost, false);
     renderer.domElement.addEventListener("webglcontextrestored", handleContextRestored, false);
 
+    let lastFrameTime = performance.now();
     const animate = () => {
       if (isContextLost) return;
       raf = requestAnimationFrame(animate);
       try {
+        const now = performance.now();
+        const dt = Math.min((now - lastFrameTime) / 1000, 0.1);
+        lastFrameTime = now;
+
+        const turntableSpeed = renderSettingsRef.current.turntableSpeed ?? 0;
+        if (renderModeRef.current && turntableSpeed > 0) {
+          bodiesGroup.rotation.y += turntableSpeed * dt;
+        } else if (bodiesGroup.rotation.y !== 0) {
+          bodiesGroup.rotation.y = 0;
+        }
+
         controls.update();
         renderer.render(scene, camera);
       } catch (err) {
@@ -753,9 +909,22 @@ export function Viewport({
       selectedFaceOverlay.geometry.dispose();
       selectedFaceMat.dispose();
       handleMat.dispose();
+      groundGeo.dispose();
+      groundShadowMat.dispose();
+      studioFloorGeo.dispose();
+      studioFloorMat.dispose();
+      floorAlphaMap.dispose();
+      sectionPlaneGeo.dispose();
+      sectionPlaneMat.dispose();
+      sectionBorderGeo.dispose();
+      sectionBorderMat.dispose();
       hoverFaceOverlayRef.current = null;
       selectedFaceOverlayRef.current = null;
       pushPullHandleRef.current = null;
+      groundShadowMatRef.current = null;
+      studioFloorRef.current = null;
+      studioFloorMatRef.current = null;
+      sectionHelperRef.current = null;
       renderer.domElement.removeEventListener("webglcontextlost", handleContextLost);
       renderer.domElement.removeEventListener("webglcontextrestored", handleContextRestored);
       transformControls.removeEventListener("dragging-changed", onDraggingChanged);
@@ -764,8 +933,14 @@ export function Viewport({
       scene.remove(gizmoHelper);
       transformControls.dispose();
       controls.dispose();
+      if (studioEnvRef.current) {
+        studioEnvRef.current.envRT.dispose();
+        studioEnvRef.current.pmrem.dispose();
+        studioEnvRef.current = null;
+      }
       envTex?.dispose();
       pmrem?.dispose();
+      roomEnvTexRef.current = null;
       renderer.dispose();
       renderer.domElement.remove();
       meshMapRef.current.clear();
@@ -781,14 +956,194 @@ export function Viewport({
     };
   }, [onCaptureReady, retryCount]);
 
-  // Sync exposure & studio visibility
+  // Sync exposure, tone mapping & Design Mode grid/axes visibility
   useEffect(() => {
     if (rendererRef.current) {
+      rendererRef.current.toneMapping = renderMode
+        ? THREE.AgXToneMapping
+        : THREE.ACESFilmicToneMapping;
       rendererRef.current.toneMappingExposure = exposure;
     }
     if (gridRef.current) gridRef.current.visible = !renderMode;
     if (axesRef.current) axesRef.current.visible = !renderMode;
-  }, [renderMode, exposure]);
+  }, [renderMode, exposure, retryCount]);
+
+  // Sync Photorealistic Render Studio PMREM environment & backdrop
+  useEffect(() => {
+    const scene = sceneRef.current;
+    const renderer = rendererRef.current;
+    if (!scene || !renderer) return;
+
+    if (renderMode) {
+      const presetId: StudioPresetId = renderSettings.studioPreset ?? "dark-showroom";
+      const presetMeta = STUDIO_PRESETS.find((p) => p.id === presetId) ?? STUDIO_PRESETS[0];
+
+      if (studioEnvRef.current) {
+        studioEnvRef.current.envRT.dispose();
+        studioEnvRef.current.pmrem.dispose();
+        studioEnvRef.current = null;
+      }
+
+      try {
+        const studioEnv = buildStudioEnvironment(renderer, presetId);
+        studioEnvRef.current = studioEnv;
+        scene.environment = studioEnv.envRT.texture;
+      } catch (err) {
+        console.warn("[CADify Viewport] Failed to build studio PMREM environment:", err);
+        scene.environment = roomEnvTexRef.current;
+      }
+
+      scene.environmentIntensity = renderSettings.envIntensity ?? 1.15;
+      scene.environmentRotation.y = THREE.MathUtils.degToRad(renderSettings.envRotation ?? 0);
+      scene.background = new THREE.Color(presetMeta.backgroundHex);
+    } else {
+      if (studioEnvRef.current) {
+        studioEnvRef.current.envRT.dispose();
+        studioEnvRef.current.pmrem.dispose();
+        studioEnvRef.current = null;
+      }
+      scene.environment = roomEnvTexRef.current;
+      scene.environmentIntensity = 1;
+      scene.environmentRotation.y = 0;
+      scene.background = null;
+    }
+  }, [renderMode, renderSettings.studioPreset, retryCount]);
+
+  // Sync Studio Environment intensity & rotation without rebuilding PMREM
+  useEffect(() => {
+    const scene = sceneRef.current;
+    if (!scene) return;
+    if (renderMode) {
+      scene.environmentIntensity = renderSettings.envIntensity ?? 1.15;
+      scene.environmentRotation.y = THREE.MathUtils.degToRad(renderSettings.envRotation ?? 0);
+    } else {
+      scene.environmentIntensity = 1;
+      scene.environmentRotation.y = 0;
+    }
+  }, [renderMode, renderSettings.envIntensity, renderSettings.envRotation, retryCount]);
+
+  // Sync Reflective Studio Floor Disc & Shadow Catcher opacity
+  useEffect(() => {
+    const shadowMat = groundShadowMatRef.current;
+    if (shadowMat) {
+      shadowMat.opacity = renderMode ? (renderSettings.shadowOpacity ?? 0.35) : 0.25;
+      shadowMat.needsUpdate = true;
+    }
+
+    const studioFloor = studioFloorRef.current;
+    const floorMat = studioFloorMatRef.current;
+    if (!studioFloor || !floorMat) return;
+
+    const floorStyle = renderSettings.floorStyle ?? "satin";
+    studioFloor.visible = renderMode && floorStyle !== "off";
+
+    const presetId: StudioPresetId = renderSettings.studioPreset ?? "dark-showroom";
+    const presetMeta = STUDIO_PRESETS.find((p) => p.id === presetId) ?? STUDIO_PRESETS[0];
+    floorMat.color.set(presetMeta.floorColor);
+
+    if (floorStyle === "glossy") {
+      floorMat.roughness = 0.08;
+      floorMat.metalness = Math.max(presetMeta.floorMetalness, 0.25);
+      floorMat.clearcoat = 1.0;
+      floorMat.clearcoatRoughness = 0.06;
+    } else if (floorStyle === "matte") {
+      floorMat.roughness = 0.88;
+      floorMat.metalness = 0.02;
+      floorMat.clearcoat = 0;
+      floorMat.clearcoatRoughness = 0.5;
+    } else {
+      // "satin" (default)
+      floorMat.roughness = presetMeta.floorRoughness;
+      floorMat.metalness = presetMeta.floorMetalness;
+      floorMat.clearcoat = 0.35;
+      floorMat.clearcoatRoughness = 0.22;
+    }
+    floorMat.needsUpdate = true;
+  }, [
+    renderMode,
+    renderSettings.studioPreset,
+    renderSettings.floorStyle,
+    renderSettings.shadowOpacity,
+    retryCount,
+  ]);
+
+  // Sync Camera Focal Length with proportional dolly distance adjustment
+  useEffect(() => {
+    const camera = cameraRef.current;
+    const controls = orbitRef.current;
+    if (!camera || !controls) return;
+
+    const targetFocal = renderSettings.focalLength ?? 50;
+    const prevFocal = lastFocalLengthRef.current;
+
+    if (prevFocal !== null && prevFocal !== targetFocal) {
+      const offset = camera.position.clone().sub(controls.target);
+      const ratio = targetFocal / prevFocal;
+      offset.multiplyScalar(ratio);
+      camera.position.copy(controls.target).add(offset);
+    }
+
+    camera.setFocalLength(targetFocal);
+    camera.updateProjectionMatrix();
+    controls.update();
+    lastFocalLengthRef.current = targetFocal;
+  }, [renderSettings.focalLength, retryCount]);
+
+  // Reset turntable rotation immediately when leaving Render Mode or stopping spin
+  useEffect(() => {
+    const group = groupRef.current;
+    if (!group) return;
+    if (!renderMode || (renderSettings.turntableSpeed ?? 0) === 0) {
+      group.rotation.y = 0;
+    }
+  }, [renderMode, renderSettings.turntableSpeed]);
+
+  // Sync SolidWorks Section View clipping plane & cyan section plane helper
+  useEffect(() => {
+    const clipPlane = clipPlaneRef.current;
+    const sign = sectionView.flipped ? 1 : -1;
+    const normal = new THREE.Vector3(
+      sectionView.axis === "X" ? sign : 0,
+      sectionView.axis === "Y" ? sign : 0,
+      sectionView.axis === "Z" ? sign : 0
+    );
+    const coplanar = new THREE.Vector3(
+      sectionView.axis === "X" ? sectionView.offset : 0,
+      sectionView.axis === "Y" ? sectionView.offset : 0,
+      sectionView.axis === "Z" ? sectionView.offset : 0
+    );
+    clipPlane.setFromNormalAndCoplanarPoint(normal, coplanar);
+
+    const active = sectionView.enabled && !renderMode;
+    const helper = sectionHelperRef.current;
+    if (helper) {
+      helper.visible = active;
+      if (sectionView.axis === "X") {
+        helper.position.set(sectionView.offset, 0, 0);
+        helper.rotation.set(0, Math.PI / 2, 0);
+      } else if (sectionView.axis === "Y") {
+        helper.position.set(0, sectionView.offset, 0);
+        helper.rotation.set(-Math.PI / 2, 0, 0);
+      } else {
+        helper.position.set(0, 0, sectionView.offset);
+        helper.rotation.set(0, 0, 0);
+      }
+    }
+
+    const activePlanes = active ? [clipPlane] : [];
+    for (const mesh of meshMapRef.current.values()) {
+      if (mesh.material instanceof THREE.MeshPhysicalMaterial) {
+        mesh.material.clippingPlanes = activePlanes;
+        mesh.material.side = active || mesh.material.opacity < 1 ? THREE.DoubleSide : THREE.FrontSide;
+        mesh.material.needsUpdate = true;
+      }
+      for (const child of mesh.children) {
+        if (child instanceof THREE.LineSegments && child.material instanceof THREE.LineBasicMaterial) {
+          child.material.clippingPlanes = activePlanes;
+        }
+      }
+    }
+  }, [sectionView, renderMode, bodies, showEdges, retryCount]);
 
   // Rebuild geometry meshes only when tessellated bodies, edges, or renderMode change
   useEffect(() => {
@@ -819,11 +1174,15 @@ export function Viewport({
         geom.setAttribute("position", new THREE.Float32BufferAttribute(body.mesh.positions, 3));
         geom.setAttribute("normal", new THREE.Float32BufferAttribute(body.mesh.normals, 3));
         geom.setIndex(body.mesh.indices);
+        applyBoxProjectionUVs(geom, 45);
 
-        const mat = new THREE.MeshStandardMaterial({
+        const clippingActive = sectionViewRef.current.enabled && !renderMode;
+        const mat = new THREE.MeshPhysicalMaterial({
           color: new THREE.Color("#c8d0da"),
           metalness: 0.7,
           roughness: 0.3,
+          clippingPlanes: clippingActive ? [clipPlaneRef.current] : [],
+          side: clippingActive ? THREE.DoubleSide : THREE.FrontSide,
         });
 
         const mesh = new THREE.Mesh(geom, mat);
@@ -849,7 +1208,12 @@ export function Viewport({
           const edges = new THREE.EdgesGeometry(geom, 24);
           const line = new THREE.LineSegments(
             edges,
-            new THREE.LineBasicMaterial({ color: 0x0f172a, opacity: 0.65, transparent: true })
+            new THREE.LineBasicMaterial({
+              color: 0x0f172a,
+              opacity: 0.65,
+              transparent: true,
+              clippingPlanes: clippingActive ? [clipPlaneRef.current] : [],
+            })
           );
           line.userData.isEdgeOverlay = true;
           mesh.add(line);
@@ -891,15 +1255,33 @@ export function Viewport({
       const isSelected = !renderMode && selectedFeatureId === feat.id;
       const isHovered = !renderMode && hoveredIdRef.current === feat.id;
       const opacity = matDef?.opacity ?? 1;
+      const clippingActive = sectionView.enabled && !renderMode;
+      const activePlanes = clippingActive ? [clipPlaneRef.current] : [];
 
-      if (mesh.material instanceof THREE.MeshStandardMaterial) {
+      if (mesh.material instanceof THREE.MeshPhysicalMaterial) {
         mesh.material.color.set(matDef?.baseColor ?? "#c8d0da");
         mesh.material.metalness = matDef?.metallic ?? 0.7;
         mesh.material.roughness = matDef?.roughness ?? 0.3;
+        mesh.material.clearcoat = matDef?.clearcoat ?? 0;
+        mesh.material.clearcoatRoughness = matDef?.clearcoatRoughness ?? 0.2;
         mesh.material.opacity = opacity;
         mesh.material.transparent = opacity < 1;
         mesh.material.depthWrite = opacity >= 1;
-        mesh.material.side = opacity < 1 ? THREE.DoubleSide : THREE.FrontSide;
+        mesh.material.clippingPlanes = activePlanes;
+        mesh.material.side = clippingActive || opacity < 1 ? THREE.DoubleSide : THREE.FrontSide;
+
+        if (isValidPbrTextureId(matDef?.textureId)) {
+          const maxAniso = rendererRef.current?.capabilities.getMaxAnisotropy() ?? 8;
+          const tex = getPbrTextureSet(matDef.textureId, maxAniso);
+          mesh.material.map = tex.map;
+          mesh.material.normalMap = tex.normalMap;
+          mesh.material.normalScale.set(tex.normalScale, tex.normalScale);
+          mesh.material.roughnessMap = tex.roughnessMap;
+        } else {
+          mesh.material.map = null;
+          mesh.material.normalMap = null;
+          mesh.material.roughnessMap = null;
+        }
 
         if (isSelected) {
           mesh.material.emissive.set("#1d4ed8");
@@ -917,10 +1299,11 @@ export function Viewport({
       for (const child of mesh.children) {
         if (child instanceof THREE.LineSegments && child.material instanceof THREE.LineBasicMaterial) {
           child.material.color.setHex(isSelected ? 0x60a5fa : 0x0f172a);
+          child.material.clippingPlanes = activePlanes;
         }
       }
     }
-  }, [features, materials, selectedFeatureId, renderMode, bodies, showEdges, retryCount]);
+  }, [features, materials, selectedFeatureId, renderMode, sectionView.enabled, bodies, showEdges, retryCount]);
 
   // Attach/detach TransformControls & sync gizmo mode / snapping
   useEffect(() => {

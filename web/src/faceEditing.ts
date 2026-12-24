@@ -38,7 +38,31 @@ export function classifyFace(feature: FeatureDef, localNormal: THREE.Vector3): C
   switch (feature.kind.type) {
     case "box":
     case "mesh":
+    case "boolean":
+    case "linearPattern":
+    case "circularPattern":
+    case "mirror":
       return classifyDominantAxis(n);
+
+    case "revolve": {
+      const axisVec =
+        feature.kind.axis === "X"
+          ? new THREE.Vector3(1, 0, 0)
+          : feature.kind.axis === "Z"
+            ? new THREE.Vector3(0, 0, 1)
+            : new THREE.Vector3(0, 1, 0);
+      const dot = n.dot(axisVec);
+      if (dot > 0.72) {
+        return { faceId: "top", label: "Revolve Top Cap", canonicalNormal: axisVec.clone() };
+      }
+      if (dot < -0.72) {
+        return { faceId: "bottom", label: "Revolve Bottom Cap", canonicalNormal: axisVec.clone().negate() };
+      }
+      const radial = n.clone().addScaledVector(axisVec, -dot);
+      if (radial.lengthSq() < 0.0001) radial.set(1, 0, 0);
+      radial.normalize();
+      return { faceId: "side", label: "Revolve Surface (Radius)", canonicalNormal: radial };
+    }
 
     case "cylinder":
     case "cone": {
@@ -60,11 +84,16 @@ export function classifyFace(feature: FeatureDef, localNormal: THREE.Vector3): C
     case "extrude": {
       const pn = planeNormal(feature.kind.sketch.plane);
       const dot = n.dot(pn);
+      const isCut = feature.kind.operation === "cut";
       if (dot > 0.75) {
-        return { faceId: "top", label: "Extrude Top", canonicalNormal: pn.clone() };
+        return { faceId: "top", label: isCut ? "Cut Top" : "Extrude Top", canonicalNormal: pn.clone() };
       }
       if (dot < -0.75) {
-        return { faceId: "bottom", label: "Extrude Bottom", canonicalNormal: pn.clone().negate() };
+        return {
+          faceId: "bottom",
+          label: isCut ? "Cut Bottom" : "Extrude Bottom",
+          canonicalNormal: pn.clone().negate(),
+        };
       }
       if (feature.kind.sketch.profile.type === "rectangle") {
         return classifyDominantAxis(n);
@@ -380,7 +409,32 @@ export function applyFacePushPull(
     void pn;
   }
 
-  if (kind.type === "mesh") {
+  if (kind.type === "revolve") {
+    if (faceId === "side" || faceId === "surface") {
+      const nextProfile: Array<[number, number]> = kind.profile.map(([r, y]) => [
+        r > 0.01 ? round2(Math.max(MIN_DIM, r + delta)) : r,
+        y,
+      ]);
+      return { kind: { ...kind, profile: nextProfile } };
+    }
+    if (faceId === "top" || faceId === "bottom") {
+      const scaleFactor = Math.max(0.1, 1 + delta / 30);
+      const nextScale: [number, number, number] = [...baseFeature.transform.scale];
+      const axisIdx = kind.axis === "X" ? 0 : kind.axis === "Z" ? 2 : 1;
+      nextScale[axisIdx] = round2(baseFeature.transform.scale[axisIdx] * scaleFactor);
+      return {
+        transform: { ...baseFeature.transform, scale: nextScale },
+      };
+    }
+  }
+
+  if (
+    kind.type === "mesh" ||
+    kind.type === "boolean" ||
+    kind.type === "linearPattern" ||
+    kind.type === "circularPattern" ||
+    kind.type === "mirror"
+  ) {
     const scaleFactor = Math.max(0.1, 1 + delta / 30);
     const nextScale: [number, number, number] = [...baseFeature.transform.scale];
     if (faceId === "+x" || faceId === "-x") nextScale[0] = round2(baseFeature.transform.scale[0] * scaleFactor);

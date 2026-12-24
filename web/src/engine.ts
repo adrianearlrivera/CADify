@@ -1,4 +1,7 @@
 import * as THREE from "three";
+import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { ADDITION, Brush, Evaluator, INTERSECTION, SUBTRACTION } from "three-bvh-csg";
 import {
   createDefaultTransform,
   type BodyMeshData,
@@ -9,6 +12,7 @@ import {
   type HistoryState,
   type MaterialDef,
   type RenderSettingsDef,
+  type SketchProfileDef,
   type TransformDef,
   type TriangleMeshData,
   type WorkplaneDef,
@@ -46,6 +50,46 @@ export interface EngineBridge {
     radius: number,
     depth: number,
     segments?: number
+  ): number;
+  extrudeCut(
+    name: string,
+    plane: WorkplaneDef,
+    offset: number,
+    profile: SketchProfileDef,
+    depth: number,
+    targetId?: number
+  ): number;
+  addRevolve(
+    name: string,
+    profile: Array<[number, number]>,
+    axis: "X" | "Y" | "Z",
+    angleDeg?: number,
+    segments?: number
+  ): number;
+  addBoolean(
+    name: string,
+    operation: "subtract" | "union" | "intersect",
+    targetId: number,
+    toolId: number
+  ): number;
+  addLinearPattern(
+    name: string,
+    sourceId: number,
+    count: number,
+    spacing: [number, number, number]
+  ): number;
+  addCircularPattern(
+    name: string,
+    sourceId: number,
+    count: number,
+    axis: "X" | "Y" | "Z",
+    angleDeg?: number
+  ): number;
+  addMirror(
+    name: string,
+    sourceId: number,
+    plane: WorkplaneDef,
+    offset?: number
   ): number;
   updateFeature(id: number, patch: FeaturePatchDef): void;
   setFeatureTransform(id: number, transform: TransformDef): void;
@@ -88,14 +132,23 @@ interface WasmCadModule {
 // preventing runtime 404 / MIME-type errors from dynamic imports of missing files.
 const wasmModules = import.meta.glob<WasmCadModule>("./wasm/pkg/cad_wasm.js");
 
-export const BUILTIN_MATERIALS: MaterialDef[] = [
-  { id: "anodized-aluminum", name: "Aluminum", baseColor: "#c8d0da", metallic: 0.78, roughness: 0.26, opacity: 1 },
-  { id: "cobalt-anodized", name: "Cobalt", baseColor: "#3b82f6", metallic: 0.85, roughness: 0.22, opacity: 1 },
-  { id: "matte-charcoal", name: "Charcoal", baseColor: "#334155", metallic: 0.12, roughness: 0.72, opacity: 1 },
+export const DEFAULT_MATERIALS: MaterialDef[] = [
+  { id: "anodized-aluminum", name: "Anodized Aluminum", baseColor: "#c8d0da", metallic: 0.78, roughness: 0.26, opacity: 1 },
+  { id: "cobalt-anodized", name: "Cobalt Anodized", baseColor: "#3b82f6", metallic: 0.85, roughness: 0.22, opacity: 1 },
+  { id: "brushed-steel", name: "Brushed Steel", baseColor: "#b8c2cc", metallic: 0.92, roughness: 0.32, opacity: 1, textureId: "brushed-steel" },
+  { id: "carbon-fiber", name: "Carbon Fiber", baseColor: "#1f242b", metallic: 0.25, roughness: 0.35, opacity: 1, textureId: "carbon-fiber", clearcoat: 0.95, clearcoatRoughness: 0.08 },
+  { id: "walnut-wood", name: "Walnut Wood", baseColor: "#6e472b", metallic: 0.02, roughness: 0.58, opacity: 1, textureId: "walnut-wood", clearcoat: 0.25, clearcoatRoughness: 0.3 },
+  { id: "architectural-concrete", name: "Architectural Concrete", baseColor: "#949aa0", metallic: 0.02, roughness: 0.88, opacity: 1, textureId: "concrete" },
+  { id: "knurled-steel", name: "Knurled Steel", baseColor: "#8c96a2", metallic: 0.88, roughness: 0.42, opacity: 1, textureId: "knurled-steel" },
+  { id: "matte-abs", name: "Matte ABS", baseColor: "#334155", metallic: 0.05, roughness: 0.68, opacity: 1, textureId: "matte-abs" },
+  { id: "hammered-copper", name: "Hammered Copper", baseColor: "#c87544", metallic: 0.92, roughness: 0.34, opacity: 1, textureId: "hammered-copper" },
+  { id: "polished-marble", name: "Polished Marble", baseColor: "#ebe9e4", metallic: 0.02, roughness: 0.14, opacity: 1, textureId: "polished-marble", clearcoat: 1.0, clearcoatRoughness: 0.05 },
+  { id: "pebbled-leather", name: "Pebbled Leather", baseColor: "#3b2c26", metallic: 0.04, roughness: 0.74, opacity: 1, textureId: "pebbled-leather" },
   { id: "brushed-brass", name: "Brass", baseColor: "#d4a843", metallic: 0.9, roughness: 0.28, opacity: 1 },
-  { id: "matte-white", name: "Matte White", baseColor: "#f1f5f9", metallic: 0.05, roughness: 0.82, opacity: 1 },
-  { id: "translucent-acrylic", name: "Acrylic", baseColor: "#93c5fd", metallic: 0.05, roughness: 0.12, opacity: 0.45 },
+  { id: "translucent-acrylic", name: "Translucent Acrylic", baseColor: "#93c5fd", metallic: 0.05, roughness: 0.12, opacity: 0.45 },
 ];
+
+export const BUILTIN_MATERIALS: MaterialDef[] = DEFAULT_MATERIALS;
 
 export function createStarterDocument(): CadDocument {
   return {
@@ -162,11 +215,14 @@ function normalizeDocument(raw: Partial<CadDocument>): CadDocument {
           metallic: typeof m.metallic === "number" ? m.metallic : 0.5,
           roughness: typeof m.roughness === "number" ? m.roughness : 0.3,
           opacity: typeof m.opacity === "number" ? m.opacity : 1,
+          ...(m.textureId !== undefined ? { textureId: String(m.textureId) } : {}),
+          ...(typeof m.clearcoat === "number" ? { clearcoat: m.clearcoat } : {}),
+          ...(typeof m.clearcoatRoughness === "number" ? { clearcoatRoughness: m.clearcoatRoughness } : {}),
         }))
       : starter.materials;
 
-  // Ensure built-in materials are available if an older doc only had 3
-  for (const builtin of BUILTIN_MATERIALS) {
+  // Ensure built-in materials are available if an older doc only had fewer
+  for (const builtin of DEFAULT_MATERIALS) {
     if (!materials.some((m) => m.id === builtin.id)) {
       materials.push({ ...builtin });
     }
@@ -205,6 +261,7 @@ function normalizeDocument(raw: Partial<CadDocument>): CadDocument {
     units: String(raw.units || "mm"),
     materials,
     renderSettings: {
+      ...raw.renderSettings,
       environment: raw.renderSettings?.environment ?? starter.renderSettings.environment,
       exposure: typeof raw.renderSettings?.exposure === "number" ? raw.renderSettings.exposure : 1.1,
       showEdges: typeof raw.renderSettings?.showEdges === "boolean" ? raw.renderSettings.showEdges : true,
@@ -227,35 +284,65 @@ export function buildTransformMatrix(transform: TransformDef): THREE.Matrix4 {
   return new THREE.Matrix4().compose(pos, quat, scl);
 }
 
+function normalizeGeometry(geom: THREE.BufferGeometry): THREE.BufferGeometry {
+  const out = geom.index ? geom.toNonIndexed() : geom.clone();
+  for (const attrName of Object.keys(out.attributes)) {
+    if (attrName !== "position" && attrName !== "normal") {
+      out.deleteAttribute(attrName);
+    }
+  }
+  if (!out.getAttribute("normal")) {
+    out.computeVertexNormals();
+  }
+  out.clearGroups();
+  return out;
+}
+
+function meshDataToGeometry(mesh: TriangleMeshData): THREE.BufferGeometry {
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute("position", new THREE.Float32BufferAttribute(mesh.positions, 3));
+  if (mesh.normals.length === mesh.positions.length) {
+    geom.setAttribute("normal", new THREE.Float32BufferAttribute(mesh.normals, 3));
+  }
+  if (mesh.indices.length > 0) {
+    geom.setIndex(mesh.indices);
+  }
+  const normalized = normalizeGeometry(geom);
+  geom.dispose();
+  return normalized;
+}
+
 function geometryToMeshData(
   geom: THREE.BufferGeometry,
   center: [number, number, number] = [0, 0, 0]
 ): TriangleMeshData {
-  const nonIndexed = geom.index ? geom.toNonIndexed() : geom;
+  const nonIndexed = normalizeGeometry(geom);
   if (center[0] !== 0 || center[1] !== 0 || center[2] !== 0) {
     nonIndexed.translate(center[0], center[1], center[2]);
   }
   nonIndexed.computeVertexNormals();
-  const pos = Array.from(nonIndexed.attributes.position.array as Float32Array);
-  const norm = Array.from(nonIndexed.attributes.normal.array as Float32Array);
+  const posAttr = nonIndexed.attributes.position;
+  const normAttr = nonIndexed.attributes.normal;
+  const pos = posAttr ? Array.from(posAttr.array as Float32Array) : [];
+  const norm = normAttr ? Array.from(normAttr.array as Float32Array) : [];
   const vertCount = pos.length / 3;
   const indices = Array.from({ length: vertCount }, (_, i) => i);
   const faceIds = Array.from({ length: Math.floor(vertCount / 3) }, () => 0);
-  if (nonIndexed !== geom) {
-    nonIndexed.dispose();
-  }
+  nonIndexed.dispose();
   geom.dispose();
   return { positions: pos, normals: norm, indices, faceIds };
 }
 
-function tessellateExtrude(kind: Extract<FeatureKindDef, { type: "extrude" }>): TriangleMeshData {
+function buildExtrudeGeometry(kind: Extract<FeatureKindDef, { type: "extrude" }>): THREE.BufferGeometry {
   const { sketch, depth } = kind;
   const safeDepth = Math.max(0.2, depth);
   const shape = new THREE.Shape();
+  let maxBevel = safeDepth * 0.4;
 
   if (sketch.profile.type === "rectangle") {
     const w = Math.max(0.2, sketch.profile.width);
     const h = Math.max(0.2, sketch.profile.height);
+    maxBevel = Math.min(w, h, safeDepth) * 0.4;
     const hw = w / 2;
     const hh = h / 2;
     shape.moveTo(-hw, -hh);
@@ -265,15 +352,23 @@ function tessellateExtrude(kind: Extract<FeatureKindDef, { type: "extrude" }>): 
     shape.closePath();
   } else {
     const r = Math.max(0.2, sketch.profile.radius);
+    maxBevel = Math.min(r * 0.45, safeDepth * 0.4);
     shape.absarc(0, 0, r, 0, Math.PI * 2, false);
   }
 
   const curveSegments =
     sketch.profile.type === "circle" ? Math.max(8, Math.min(128, sketch.profile.segments ?? 48)) : 12;
 
+  const rawBevel = Math.max(0, kind.bevelRadius ?? 0);
+  const safeBevel = rawBevel > 0 ? Math.min(rawBevel, maxBevel) : 0;
+  const bevelEnabled = safeBevel > 0;
+
   const geom = new THREE.ExtrudeGeometry(shape, {
     depth: safeDepth,
-    bevelEnabled: false,
+    bevelEnabled,
+    bevelThickness: safeBevel,
+    bevelSize: safeBevel,
+    bevelSegments: kind.bevelStyle === "chamfer" ? 1 : 5,
     curveSegments,
   });
 
@@ -291,58 +386,185 @@ function tessellateExtrude(kind: Extract<FeatureKindDef, { type: "extrude" }>): 
   }
   // XY stays as-is (extrudes along +Z)
 
-  return geometryToMeshData(geom, [0, 0, 0]);
+  const normalized = normalizeGeometry(geom);
+  geom.dispose();
+  return normalized;
+}
+
+function buildRevolveGeometry(kind: Extract<FeatureKindDef, { type: "revolve" }>): THREE.BufferGeometry {
+  const rawProfile = kind.profile.length >= 2 ? kind.profile : [[0, 0], [10, 0], [10, 20], [0, 20]];
+  const points = rawProfile.map(([r, y]) => new THREE.Vector2(Math.max(0, r), y));
+  const segments = Math.max(6, Math.min(128, Math.round(kind.segments || 36)));
+  const phiLength = THREE.MathUtils.degToRad(Math.max(1, Math.min(360, kind.angleDeg || 360)));
+
+  const geom = new THREE.LatheGeometry(points, segments, 0, phiLength);
+  if (kind.axis === "X") {
+    geom.rotateZ(-Math.PI / 2);
+  } else if (kind.axis === "Z") {
+    geom.rotateX(Math.PI / 2);
+  }
+
+  const normalized = normalizeGeometry(geom);
+  geom.dispose();
+  return normalized;
+}
+
+function buildBaseGeometry(kind: FeatureKindDef): THREE.BufferGeometry | null {
+  let raw: THREE.BufferGeometry | null = null;
+  let center: [number, number, number] = [0, 0, 0];
+
+  switch (kind.type) {
+    case "box": {
+      const w = Math.max(0.2, kind.width);
+      const h = Math.max(0.2, kind.height);
+      const d = Math.max(0.2, kind.depth);
+      const bevelRadius = Math.max(0, kind.bevelRadius ?? 0);
+      if (bevelRadius > 0) {
+        const safeRadius = Math.min(bevelRadius, Math.min(w, h, d) * 0.45);
+        const segments = kind.bevelStyle === "chamfer" ? 1 : 4;
+        raw = new RoundedBoxGeometry(w, h, d, segments, safeRadius);
+      } else {
+        raw = new THREE.BoxGeometry(w, h, d);
+      }
+      center = kind.center;
+      break;
+    }
+    case "cylinder":
+      raw = new THREE.CylinderGeometry(
+        Math.max(0.2, kind.radius),
+        Math.max(0.2, kind.radius),
+        Math.max(0.2, kind.height),
+        Math.max(6, Math.round(kind.segments))
+      );
+      center = kind.center;
+      break;
+    case "sphere": {
+      const seg = Math.max(8, Math.round(kind.segments));
+      raw = new THREE.SphereGeometry(
+        Math.max(0.2, kind.radius),
+        seg,
+        Math.max(6, Math.round(seg * 0.75))
+      );
+      center = kind.center;
+      break;
+    }
+    case "cone":
+      raw = new THREE.CylinderGeometry(
+        Math.max(0, kind.topRadius),
+        Math.max(0.2, kind.bottomRadius),
+        Math.max(0.2, kind.height),
+        Math.max(6, Math.round(kind.segments))
+      );
+      center = kind.center;
+      break;
+    case "extrude":
+      return buildExtrudeGeometry(kind);
+    case "revolve":
+      return buildRevolveGeometry(kind);
+    case "mesh":
+      return meshDataToGeometry(kind.mesh);
+    case "boolean":
+    case "linearPattern":
+    case "circularPattern":
+    case "mirror":
+      return null;
+  }
+
+  if (!raw) return null;
+  const normalized = normalizeGeometry(raw);
+  raw.dispose();
+  if (center[0] !== 0 || center[1] !== 0 || center[2] !== 0) {
+    normalized.translate(center[0], center[1], center[2]);
+  }
+  return normalized;
+}
+
+function flipGeometryWinding(geom: THREE.BufferGeometry): void {
+  const index = geom.getIndex();
+  if (index) {
+    const arr = index.array as Uint16Array | Uint32Array;
+    for (let i = 0; i + 2 < arr.length; i += 3) {
+      const tmp = arr[i + 1];
+      arr[i + 1] = arr[i + 2];
+      arr[i + 2] = tmp;
+    }
+    index.needsUpdate = true;
+  } else {
+    const pos = geom.getAttribute("position");
+    if (pos) {
+      for (let i = 0; i + 2 < pos.count; i += 3) {
+        const x1 = pos.getX(i + 1);
+        const y1 = pos.getY(i + 1);
+        const z1 = pos.getZ(i + 1);
+        pos.setXYZ(i + 1, pos.getX(i + 2), pos.getY(i + 2), pos.getZ(i + 2));
+        pos.setXYZ(i + 2, x1, y1, z1);
+      }
+      pos.needsUpdate = true;
+    }
+  }
+  geom.computeVertexNormals();
+}
+
+function buildMirrorMatrix(plane: WorkplaneDef, offset: number): THREE.Matrix4 {
+  const m = new THREE.Matrix4();
+  if (plane === "YZ") {
+    // Reflect across X = offset
+    m.makeTranslation(offset, 0, 0)
+      .multiply(new THREE.Matrix4().makeScale(-1, 1, 1))
+      .multiply(new THREE.Matrix4().makeTranslation(-offset, 0, 0));
+  } else if (plane === "XZ") {
+    // Reflect across Y = offset
+    m.makeTranslation(0, offset, 0)
+      .multiply(new THREE.Matrix4().makeScale(1, -1, 1))
+      .multiply(new THREE.Matrix4().makeTranslation(0, -offset, 0));
+  } else {
+    // XY: Reflect across Z = offset
+    m.makeTranslation(0, 0, offset)
+      .multiply(new THREE.Matrix4().makeScale(1, 1, -1))
+      .multiply(new THREE.Matrix4().makeTranslation(0, 0, -offset));
+  }
+  return m;
+}
+
+function evaluateCsgGeometries(
+  evaluator: Evaluator,
+  geomAWorld: THREE.BufferGeometry,
+  geomBWorld: THREE.BufferGeometry,
+  op: "subtract" | "union" | "intersect"
+): THREE.BufferGeometry | null {
+  const brushA = new Brush(normalizeGeometry(geomAWorld));
+  const brushB = new Brush(normalizeGeometry(geomBWorld));
+  brushA.updateMatrixWorld(true);
+  brushB.updateMatrixWorld(true);
+
+  const csgOp =
+    op === "subtract" ? SUBTRACTION : op === "union" ? ADDITION : INTERSECTION;
+
+  let resultBrush: Brush | null = null;
+  try {
+    resultBrush = evaluator.evaluate(brushA, brushB, csgOp);
+    if (!resultBrush || !resultBrush.geometry) return null;
+    const pos = resultBrush.geometry.getAttribute("position");
+    if (!pos || pos.count < 3) return null;
+    return normalizeGeometry(resultBrush.geometry);
+  } finally {
+    brushA.disposeCacheData();
+    brushA.geometry.dispose();
+    brushB.disposeCacheData();
+    brushB.geometry.dispose();
+    if (resultBrush) {
+      resultBrush.disposeCacheData();
+      resultBrush.geometry.dispose();
+    }
+  }
 }
 
 export function tessellateFeature(f: FeatureDef): TriangleMeshData {
-  const kind = f.kind;
-  switch (kind.type) {
-    case "box":
-      return geometryToMeshData(
-        new THREE.BoxGeometry(
-          Math.max(0.2, kind.width),
-          Math.max(0.2, kind.height),
-          Math.max(0.2, kind.depth)
-        ),
-        kind.center
-      );
-    case "cylinder":
-      return geometryToMeshData(
-        new THREE.CylinderGeometry(
-          Math.max(0.2, kind.radius),
-          Math.max(0.2, kind.radius),
-          Math.max(0.2, kind.height),
-          Math.max(6, Math.round(kind.segments))
-        ),
-        kind.center
-      );
-    case "sphere": {
-      const seg = Math.max(8, Math.round(kind.segments));
-      return geometryToMeshData(
-        new THREE.SphereGeometry(Math.max(0.2, kind.radius), seg, Math.max(6, Math.round(seg * 0.75))),
-        kind.center
-      );
-    }
-    case "cone":
-      return geometryToMeshData(
-        new THREE.CylinderGeometry(
-          Math.max(0, kind.topRadius),
-          Math.max(0.2, kind.bottomRadius),
-          Math.max(0.2, kind.height),
-          Math.max(6, Math.round(kind.segments))
-        ),
-        kind.center
-      );
-    case "extrude":
-      return tessellateExtrude(kind);
-    case "mesh":
-      return {
-        positions: [...kind.mesh.positions],
-        normals: [...kind.mesh.normals],
-        indices: [...kind.mesh.indices],
-        faceIds: [...kind.mesh.faceIds],
-      };
+  const geom = buildBaseGeometry(f.kind);
+  if (!geom) {
+    return { positions: [], normals: [], indices: [], faceIds: [] };
   }
+  return geometryToMeshData(geom, [0, 0, 0]);
 }
 
 function parseBinaryStl(buffer: ArrayBuffer): TriangleMeshData {
@@ -621,16 +843,230 @@ function createDocumentEngine(mode: "wasm" | "preview", rawWasm?: WasmCadEngineI
     redoStack.length = 0;
   };
 
-  const tessellateScene = (): BodyMeshData[] =>
-    doc.features
-      .filter((f) => f.visible)
-      .map((f) => ({
-        featureId: f.id,
-        name: f.name,
-        materialId: f.materialId,
-        transform: cloneTransform(f.transform),
-        mesh: tessellateFeature(f),
-      }));
+  const tessellateScene = (): BodyMeshData[] => {
+    interface EvaluatedBody {
+      feature: FeatureDef;
+      localGeom: THREE.BufferGeometry;
+      worldMatrix: THREE.Matrix4;
+      consumed: boolean;
+    }
+
+    const bodies = new Map<number, EvaluatedBody>();
+    const order: number[] = [];
+
+    // Pass 1: build base BufferGeometry + world Matrix4 for standard primitives
+    for (const f of doc.features) {
+      if (!f.visible) continue;
+      if (f.kind.type === "extrude" && f.kind.operation === "cut") continue;
+      const geom = buildBaseGeometry(f.kind);
+      if (!geom) continue;
+      bodies.set(f.id, {
+        feature: f,
+        localGeom: geom,
+        worldMatrix: buildTransformMatrix(f.transform),
+        consumed: false,
+      });
+      order.push(f.id);
+    }
+
+    // Pass 2: evaluate CSG cuts, booleans, patterns, and mirrors in feature-tree order
+    const evaluator = new Evaluator();
+    evaluator.attributes = ["position", "normal"];
+    evaluator.useGroups = false;
+
+    const processedIds = new Set<number>();
+
+    for (const f of doc.features) {
+      if (!f.visible) continue;
+      const kind = f.kind;
+
+      if (kind.type === "extrude" && kind.operation === "cut") {
+        const cutLocal = buildBaseGeometry(kind);
+        if (!cutLocal) continue;
+        const cutWorld = cutLocal.clone().applyMatrix4(buildTransformMatrix(f.transform));
+        cutLocal.dispose();
+        cutWorld.computeBoundingBox();
+
+        const targets: EvaluatedBody[] = [];
+        if (kind.targetId !== undefined) {
+          const explicit = bodies.get(kind.targetId);
+          if (explicit && !explicit.consumed) {
+            targets.push(explicit);
+          }
+        }
+        if (targets.length === 0) {
+          for (const id of order) {
+            if (!processedIds.has(id)) continue;
+            const b = bodies.get(id);
+            if (b && !b.consumed) targets.push(b);
+          }
+        }
+
+        for (const target of targets) {
+          try {
+            const targetWorld = target.localGeom.clone().applyMatrix4(target.worldMatrix);
+            targetWorld.computeBoundingBox();
+            if (
+              cutWorld.boundingBox &&
+              targetWorld.boundingBox &&
+              !cutWorld.boundingBox.intersectsBox(targetWorld.boundingBox)
+            ) {
+              targetWorld.dispose();
+              continue;
+            }
+            const resultWorld = evaluateCsgGeometries(evaluator, targetWorld, cutWorld, "subtract");
+            targetWorld.dispose();
+            if (resultWorld) {
+              const invTarget = target.worldMatrix.clone().invert();
+              resultWorld.applyMatrix4(invTarget);
+              resultWorld.computeVertexNormals();
+              target.localGeom.dispose();
+              target.localGeom = resultWorld;
+            }
+          } catch {
+            // Invalid or non-overlapping cut — keep target geometry intact
+          }
+        }
+        cutWorld.dispose();
+      } else if (kind.type === "boolean") {
+        const target = bodies.get(kind.targetId);
+        const tool = bodies.get(kind.toolId);
+        if (target && tool && !target.consumed && !tool.consumed) {
+          const targetWorld = target.localGeom.clone().applyMatrix4(target.worldMatrix);
+          const toolWorld = tool.localGeom.clone().applyMatrix4(tool.worldMatrix);
+          try {
+            const resultWorld = evaluateCsgGeometries(evaluator, targetWorld, toolWorld, kind.operation);
+            if (resultWorld) {
+              target.consumed = true;
+              tool.consumed = true;
+              bodies.set(f.id, {
+                feature: f,
+                localGeom: resultWorld,
+                worldMatrix: buildTransformMatrix(f.transform),
+                consumed: false,
+              });
+              order.push(f.id);
+            }
+          } catch {
+            // Keep target and tool unconsumed on CSG failure
+          } finally {
+            targetWorld.dispose();
+            toolWorld.dispose();
+          }
+        }
+      } else if (kind.type === "linearPattern") {
+        const source = bodies.get(kind.sourceId);
+        if (source) {
+          const count = Math.max(1, Math.min(64, Math.round(kind.count)));
+          const [sx, sy, sz] = kind.spacing;
+          const sourceWorld = source.localGeom.clone().applyMatrix4(source.worldMatrix);
+          const clones: THREE.BufferGeometry[] = [];
+          const startIdx = count >= 2 ? 1 : 0;
+          const endIdx = count >= 2 ? count : 1;
+          for (let i = startIdx; i < endIdx; i++) {
+            const step = count >= 2 ? i : 1;
+            const g = normalizeGeometry(sourceWorld);
+            g.translate(sx * step, sy * step, sz * step);
+            clones.push(g);
+          }
+          sourceWorld.dispose();
+          if (clones.length > 0) {
+            const merged = mergeGeometries(clones, false);
+            for (const g of clones) g.dispose();
+            if (merged) {
+              bodies.set(f.id, {
+                feature: f,
+                localGeom: normalizeGeometry(merged),
+                worldMatrix: buildTransformMatrix(f.transform),
+                consumed: false,
+              });
+              merged.dispose();
+              order.push(f.id);
+            }
+          }
+        }
+      } else if (kind.type === "circularPattern") {
+        const source = bodies.get(kind.sourceId);
+        if (source) {
+          const count = Math.max(1, Math.min(64, Math.round(kind.count)));
+          const totalAngleRad = THREE.MathUtils.degToRad(kind.angleDeg || 360);
+          const isFullCircle = Math.abs((kind.angleDeg || 360) - 360) < 1e-3;
+          const stepAngle =
+            count <= 1 ? totalAngleRad : isFullCircle ? totalAngleRad / count : totalAngleRad / (count - 1);
+          const axisVec =
+            kind.axis === "X"
+              ? new THREE.Vector3(1, 0, 0)
+              : kind.axis === "Z"
+                ? new THREE.Vector3(0, 0, 1)
+                : new THREE.Vector3(0, 1, 0);
+
+          const sourceWorld = source.localGeom.clone().applyMatrix4(source.worldMatrix);
+          const clones: THREE.BufferGeometry[] = [];
+          const startIdx = count >= 2 ? 1 : 0;
+          const endIdx = count >= 2 ? count : 1;
+          for (let i = startIdx; i < endIdx; i++) {
+            const step = count >= 2 ? i : 1;
+            const rotMatrix = new THREE.Matrix4().makeRotationAxis(axisVec, stepAngle * step);
+            const g = normalizeGeometry(sourceWorld);
+            g.applyMatrix4(rotMatrix);
+            clones.push(g);
+          }
+          sourceWorld.dispose();
+          if (clones.length > 0) {
+            const merged = mergeGeometries(clones, false);
+            for (const g of clones) g.dispose();
+            if (merged) {
+              bodies.set(f.id, {
+                feature: f,
+                localGeom: normalizeGeometry(merged),
+                worldMatrix: buildTransformMatrix(f.transform),
+                consumed: false,
+              });
+              merged.dispose();
+              order.push(f.id);
+            }
+          }
+        }
+      } else if (kind.type === "mirror") {
+        const source = bodies.get(kind.sourceId);
+        if (source) {
+          const sourceWorld = source.localGeom.clone().applyMatrix4(source.worldMatrix);
+          const mirrorMat = buildMirrorMatrix(kind.plane, kind.offset);
+          const mirrored = normalizeGeometry(sourceWorld);
+          sourceWorld.dispose();
+          mirrored.applyMatrix4(mirrorMat);
+          flipGeometryWinding(mirrored);
+          bodies.set(f.id, {
+            feature: f,
+            localGeom: mirrored,
+            worldMatrix: buildTransformMatrix(f.transform),
+            consumed: false,
+          });
+          order.push(f.id);
+        }
+      }
+
+      processedIds.add(f.id);
+    }
+
+    const result: BodyMeshData[] = [];
+    for (const id of order) {
+      const b = bodies.get(id);
+      if (!b) continue;
+      if (b.consumed) {
+        b.localGeom.dispose();
+        continue;
+      }
+      result.push({
+        featureId: b.feature.id,
+        name: b.feature.name,
+        materialId: b.feature.materialId,
+        transform: cloneTransform(b.feature.transform),
+        mesh: geometryToMeshData(b.localGeom, [0, 0, 0]),
+      });
+    }
+    return result;
+  };
 
   return {
     mode,
@@ -689,7 +1125,7 @@ function createDocumentEngine(mode: "wasm" | "preview", rawWasm?: WasmCadEngineI
         id,
         name,
         visible: true,
-        materialId: "matte-charcoal",
+        materialId: "matte-abs",
         transform: createDefaultTransform([cx, cy, cz]),
         kind: { type: "cone", bottomRadius, topRadius, height, segments, center: [0, 0, 0] },
       });
@@ -737,6 +1173,137 @@ function createDocumentEngine(mode: "wasm" | "preview", rawWasm?: WasmCadEngineI
             offset,
             profile: { type: "circle", radius, segments },
           },
+        },
+      });
+      syncToWasm();
+      return id;
+    },
+
+    extrudeCut(name, plane, offset, profile, depth, targetId) {
+      pushUndoSnapshot();
+      const id = nextId++;
+      doc.features.push({
+        id,
+        name,
+        visible: true,
+        materialId: "matte-abs",
+        transform: createDefaultTransform([0, 0, 0]),
+        kind: {
+          type: "extrude",
+          operation: "cut",
+          ...(targetId !== undefined ? { targetId } : {}),
+          depth,
+          sketch: {
+            plane,
+            offset,
+            profile,
+          },
+        },
+      });
+      syncToWasm();
+      return id;
+    },
+
+    addRevolve(name, profile, axis, angleDeg = 360, segments = 36) {
+      pushUndoSnapshot();
+      const id = nextId++;
+      doc.features.push({
+        id,
+        name,
+        visible: true,
+        materialId: "brushed-brass",
+        transform: createDefaultTransform([0, 0, 0]),
+        kind: {
+          type: "revolve",
+          profile: profile.map(([r, y]) => [r, y]),
+          axis,
+          angleDeg,
+          segments,
+        },
+      });
+      syncToWasm();
+      return id;
+    },
+
+    addBoolean(name, operation, targetId, toolId) {
+      pushUndoSnapshot();
+      const id = nextId++;
+      const targetFeature = doc.features.find((f) => f.id === targetId);
+      doc.features.push({
+        id,
+        name,
+        visible: true,
+        materialId: targetFeature?.materialId ?? "anodized-aluminum",
+        transform: createDefaultTransform([0, 0, 0]),
+        kind: {
+          type: "boolean",
+          operation,
+          targetId,
+          toolId,
+        },
+      });
+      syncToWasm();
+      return id;
+    },
+
+    addLinearPattern(name, sourceId, count, spacing) {
+      pushUndoSnapshot();
+      const id = nextId++;
+      const sourceFeature = doc.features.find((f) => f.id === sourceId);
+      doc.features.push({
+        id,
+        name,
+        visible: true,
+        materialId: sourceFeature?.materialId ?? "anodized-aluminum",
+        transform: createDefaultTransform([0, 0, 0]),
+        kind: {
+          type: "linearPattern",
+          sourceId,
+          count: Math.max(2, Math.round(count)),
+          spacing: [spacing[0], spacing[1], spacing[2]],
+        },
+      });
+      syncToWasm();
+      return id;
+    },
+
+    addCircularPattern(name, sourceId, count, axis, angleDeg = 360) {
+      pushUndoSnapshot();
+      const id = nextId++;
+      const sourceFeature = doc.features.find((f) => f.id === sourceId);
+      doc.features.push({
+        id,
+        name,
+        visible: true,
+        materialId: sourceFeature?.materialId ?? "anodized-aluminum",
+        transform: createDefaultTransform([0, 0, 0]),
+        kind: {
+          type: "circularPattern",
+          sourceId,
+          count: Math.max(2, Math.round(count)),
+          axis,
+          angleDeg,
+        },
+      });
+      syncToWasm();
+      return id;
+    },
+
+    addMirror(name, sourceId, plane, offset = 0) {
+      pushUndoSnapshot();
+      const id = nextId++;
+      const sourceFeature = doc.features.find((f) => f.id === sourceId);
+      doc.features.push({
+        id,
+        name,
+        visible: true,
+        materialId: sourceFeature?.materialId ?? "anodized-aluminum",
+        transform: createDefaultTransform([0, 0, 0]),
+        kind: {
+          type: "mirror",
+          sourceId,
+          plane,
+          offset,
         },
       });
       syncToWasm();
